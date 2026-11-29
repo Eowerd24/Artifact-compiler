@@ -1141,16 +1141,29 @@ folders do not decide state.
    (PRs #8–#11); that line is not this one's concern, and nothing here
    touches it.
 
+## Locked: scripts only for now (operator, 2026-11-29)
+
+Prompt and runbook approval (consequence 1) is decided: **only scripts are
+approved as S2-1 records for now.** Prompts and runbooks stay unapproved
+drafts until an upstream `ucc.artifact` allows those types.
+
+- WP5b's `lib approve` accepts `scripts/<filename>` (Bash, Python,
+  PowerShell, SQL) and refuses `prompts/…` and `runbooks/…` with a typed
+  error that says why (the contract allows only `script` artifacts), never
+  a silent skip.
+- There is no folder-based approval fallback for prompts or runbooks, so
+  there is still exactly one approval authority.
+- They can still be compiled, verified, tagged and collected as drafts;
+  the manifest (built from records) won't list them.
+- Never write a prompt or runbook as a `script` record to get around this.
+- **Revisit when** a re-vendored `ucc-contracts` adds prompt/runbook
+  artifact types; that re-vendor is itself a separate, deliberate decision.
+
 ## Still open after this decision
 
-1. **Prompt and runbook approval** (new, from consequence 1). Options:
-   wait for an upstream `ucc.artifact` that allows them; or approve only
-   scripts as records for now and leave prompts and runbooks as unapproved
-   drafts. A folder-based fallback for them would bring back the
-   two-authority problem this decision removed.
-2. **The manifest shape** (`STORAGE_PLANE.md` §6 and `LEDGER_SCHEMA.md` are
+1. **The manifest shape** (`STORAGE_PLANE.md` §6 and `LEDGER_SCHEMA.md` are
    missing). The manifest is now built from records.
-3. **The `revoked/` and `superseded/` layout**, now projections:
+2. **The `revoked/` and `superseded/` layout**, now projections:
    `revoked/<kind>/` is still the recommendation.
-4. WP5a's remaining flags: verdict policy, PowerShell `pwsh-parse`,
+3. WP5a's remaining flags: verdict policy, PowerShell `pwsh-parse`,
    per-run history, and the verify/compile events.
