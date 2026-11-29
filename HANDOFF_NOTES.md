@@ -1076,3 +1076,168 @@ operator chose it over approach B, storing the plan at compile time.
    shellcheck, ruff, sqlfluff and pwsh 7.4+.
 3. Revocation/manifest/index and the event decision, as WP4's next steps
    2-5 describe.
+
+---
+
+# Locked decision: S2-1 records are the approval authority (operator, 2026-11-29)
+
+This closes decision 1 from WP4 (items 4-5) and the first item of WP5a's
+"Open decisions flagged". The operator chose records over folders.
+
+**Decision.** Whether an artifact is approved, verified or published is
+whatever the S2-1 canonical records say (`canonical/artifact-compiler/`:
+`ucc.artifact`, `ucc.artifact_revision`, `ucc.verification`,
+`ucc.approval`, `ucc.publication`). The `drafts/` and `approved/`
+folders do not decide state.
+
+- `soloctl lib approve` (WP5b) is an edge command. It goes through the
+  existing `ArtifactPort`/`artifact_store` path and then writes the copy
+  into `approved/<kind>/<filename>`. `approved/` is a projection that can
+  be rebuilt from the records.
+- `drafts/` is unchanged. Compile still writes there, and drafts are still
+  not records, so they have no `art_`/`rev_` ID (AGENTS.md §1.2).
+- The compile core, `library/tags.py`, `library/collections.py` and
+  `soloctl/verification/` stay contract-free. Only the edge imports
+  `artifact_port`/`artifact_store`.
+- This overrides COMPILER_PLAN D2 ("directory is truth") for approval
+  state. The operator is source-of-truth #1, and S2-1 is already merged.
+- Approval must keep `<kind>/<filename>` when it writes the projection, so
+  tag and collection references stay valid (WP4 items 4-5).
+
+## What this settles
+
+- The manifest and approval gates read records, not folders. A WP5a file
+  result in `library/verification/` is evidence about a draft's bytes, not
+  an authority. Approval needs a `ucc.verification` record for the
+  revision.
+- `inconclusive` from `soloctl verify` must never become a `passed`
+  record. It maps to `pending`, or to no record at all; WP5b picks one.
+- Revocation and withdrawal act on records (`withdraw_publication`), and
+  the folders follow.
+
+## Consequences found while recording this (facts, checked on `main` at `4adca6c`)
+
+1. **Prompts and runbooks cannot become records yet.** The vendored
+   `ucc-contracts` v0.3.0 `ucc.artifact` schema fixes `artifact_type` to
+   `"script"`, and `artifact_store.create_script_revision` writes only
+   scripts (default `content_path` `bin/script.sh`). With records as the
+   authority, PowerShell/SQL/Bash/Python scripts can be approved, but
+   prompts and runbooks can't until the contract allows them. This is a
+   new open decision (below). Never write a prompt as a `script` record to
+   get around it.
+2. **There is no port method for verification records.**
+   `artifact_store.record_verification` exists, but `ArtifactPort`'s seven
+   methods (`get_revision`, `resolve_publication`,
+   `verify_execution_eligibility`, `create_script_revision`,
+   `approve_revision`, `publish_revision`, `withdraw_publication`) have no
+   verification method. WP5b has to bridge `verify` results into
+   `ucc.verification` records through the store at the edge, or the port
+   needs a new method, which is an upstream contract question.
+3. **Every mutation needs a canonical actor ID** (`created_by`, `act_…`).
+   The single operator needs a real actor ID from configuration or an
+   existing record; it must never be invented (AGENTS.md §1.2).
+4. **Approval now depends on the vendored contracts.** This line stays on
+   v0.3.0. The separate `ucc-stage3-base` line has adopted later contracts
+   (PRs #8–#11); that line is not this one's concern, and nothing here
+   touches it.
+
+## Locked: scripts only for now (operator, 2026-11-29)
+
+Prompt and runbook approval (consequence 1) is decided: **only scripts are
+approved as S2-1 records for now.** Prompts and runbooks stay unapproved
+drafts until an upstream `ucc.artifact` allows those types.
+
+- WP5b's `lib approve` accepts `scripts/<filename>` (Bash, Python,
+  PowerShell, SQL) and refuses `prompts/…` and `runbooks/…` with a typed
+  error that says why (the contract allows only `script` artifacts), never
+  a silent skip.
+- There is no folder-based approval fallback for prompts or runbooks, so
+  there is still exactly one approval authority.
+- They can still be compiled, verified, tagged and collected as drafts;
+  the manifest (built from records) won't list them.
+- Never write a prompt or runbook as a `script` record to get around this.
+- **Revisit when** a re-vendored `ucc-contracts` adds prompt/runbook
+  artifact types; that re-vendor is itself a separate, deliberate decision.
+
+## Locked: `revoked/<kind>/` and `superseded/<kind>/` (operator, 2026-11-29)
+
+The flat `revoked/` and `superseded/` folders become per-kind, mirroring
+`drafts/` and `approved/`:
+
+```text
+artifacts/revoked/{scripts,prompts,runbooks}/
+artifacts/superseded/{scripts,prompts,runbooks}/
+```
+
+- This fixes the cross-kind collision: `prompts/foo.md` and
+  `runbooks/foo.md` can both be revoked without clashing.
+- Like `approved/`, both are projections of the records, written at the
+  edge; the move keeps `<kind>/<filename>`.
+- Not implemented yet. WP5b does it:
+  - `LibraryPaths.required_directories()` creates the kind
+    subdirectories, so `init` lays them out (existing libraries gain them
+    on the next `init`, which is idempotent);
+  - compile's collision check also treats a name in `revoked/<kind>/` or
+    `superseded/<kind>/` as taken, so a revoked name isn't reused;
+  - `library/refs.status_of` reports `revoked`/`superseded` instead of
+    `missing`.
+- This deviates from the roadmap's layout (flat `revoked/` and
+  `superseded/`); the operator is source-of-truth #1.
+
+## Locked: how verification feeds approval (operator, 2026-11-29)
+
+Four WP5b decisions, accepted as recommended:
+
+1. **Verify results reach the records through the store, at the edge.**
+   `lib approve` calls `artifact_store.record_verification` directly,
+   because `ArtifactPort` has no verification method. A port method is
+   flagged as a future upstream contract addition; nothing in the vendored
+   contract is edited.
+2. **`inconclusive` maps to `pending`.** The record shows verification
+   was attempted, and approval still refuses. `passed` is written only for
+   a `passed` verdict; `failed` for `failed`.
+3. **A required check whose tool is missing stays `inconclusive`.** Bash
+   keeps `shellcheck` required (COMPILER_PLAN S6 names a shellcheck gate
+   for approval), so a Bash script can't pass on a machine without
+   shellcheck.
+4. **PowerShell's `pwsh-parse` becomes required**, and the PowerShell
+   plan `complete=True`. PowerShell scripts pass on machines with pwsh
+   7.4+ and are `inconclusive` (hence `pending`) elsewhere.
+   `psscriptanalyzer` stays advisory. This is a deliberate exception to
+   WP4's "a tool soloctl doesn't depend on is advisory" rule, made because
+   approval now depends on the verdict. Not implemented yet: WP5b changes
+   `soloctl/emitters/powershell.py` and updates the WP4 tests that pin the
+   advisory state (`test_external_checks_are_advisory[powershell]`,
+   `test_complete_only_with_a_required_in_process_check[powershell]`,
+   `test_powershell_plan_checks_and_incomplete_note`,
+   `test_powershell_basics`, and the WP5a rebuilt-plan guard).
+
+## Locked: the operator's actor ID comes from `soloctl.toml` (operator, 2026-11-29)
+
+Every record write needs a canonical `created_by` actor ID. It comes from
+a new `soloctl.toml` key that the operator fills in:
+
+```toml
+operator_actor_id = "act_01JXXXXXXXXXXXXXXXXXXXXXXX"   # placeholder: use your real actor ID
+```
+
+- soloctl never generates, guesses or defaults it (AGENTS.md §1.2).
+  Actor records are not this module's to create.
+- The value must be an `act_` ID in the vendored contract's ID format
+  (`^[a-z][a-z0-9]*_[0-9A-HJKMNP-TV-Z]{26}$` with prefix `act`). A bad value
+  is a `ConfigError` at load time, naming the key and the expected form.
+- The key is optional so the rest of soloctl keeps working without it.
+  `lib approve` (and any other record-writing command) refuses with an
+  actionable message when it's missing, before touching any record.
+- Not implemented yet. WP5b adds it to `SoloctlConfig` and `_KNOWN_KEYS`
+  in `soloctl/config.py` (unknown keys are already refused there), with
+  tests for missing, malformed and valid values.
+
+## Still open after this decision
+
+1. **The manifest shape** (`STORAGE_PLANE.md` §6 and `LEDGER_SCHEMA.md` are
+   missing). The manifest is now built from records. Blocks WP5c.
+2. **Verification history** (per run vs latest only). Recommended:
+   latest-only files, since `ucc.verification` records keep history.
+3. **Events** for compile/verify/tag/collection: recommended to defer to
+   the ledger phase (roadmap step 23).
