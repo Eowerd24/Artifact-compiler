@@ -1,9 +1,13 @@
 """PowerShell emitter — `#` comment header, body shebang hoisted to line 1,
 `#Requires` statements surfaced in the verification plan.
 
-Neither check can run without `pwsh`, which soloctl doesn't depend on, so
-both are advisory and the plan is `complete=False`: soloctl alone cannot
-establish that a PowerShell artifact passes automatic verification.
+Both checks need `pwsh`, which soloctl doesn't depend on. `pwsh-parse` is
+nevertheless *required* and the plan `complete=True` (operator-locked
+2026-11-29, WP5b): approval now depends on the verdict, so a PowerShell
+script passes on a machine with pwsh 7.4+ and is `inconclusive` (a required
+check that can't run) everywhere else. This is a deliberate exception to
+WP4's "a tool soloctl doesn't depend on is advisory" rule.
+`psscriptanalyzer` stays advisory.
 """
 from __future__ import annotations
 
@@ -68,8 +72,8 @@ class PowerShellEmitter:
     def verification_plan(self, candidate: ArtifactCandidate) -> VerificationPlan:
         require_supported(self, candidate)
         notes = [
-            "no required check: PowerShell can only be parsed by pwsh, which "
-            "soloctl does not depend on; treat as cannot-auto-verify",
+            "pwsh-parse is required: without pwsh 7.4+ on PATH the verdict is "
+            "inconclusive, never passed",
         ]
         requires = self.requires(candidate)
         if requires:
@@ -80,11 +84,11 @@ class PowerShellEmitter:
             artifact_type=self.artifact_type,
             checks=(
                 VerificationCheck(
-                    name="pwsh-parse", kind="external", required=False,
+                    name="pwsh-parse", kind="external", required=True,
                     description="parse with the PowerShell language parser "
                                 "(no execution); needs pwsh 7.4+ for "
-                                "-CommandWithArgs; advisory because pwsh is "
-                                "not a soloctl dependency",
+                                "-CommandWithArgs; required (WP5b), so "
+                                "without pwsh the verdict is inconclusive",
                     tool="pwsh",
                     argv=(*_PWSH_PREFIX, PWSH_PARSE_SCRIPT, ARTIFACT_PATH)),
                 VerificationCheck(
@@ -95,7 +99,7 @@ class PowerShellEmitter:
                     tool="pwsh",
                     argv=(*_PWSH_PREFIX, PSSA_SCRIPT, ARTIFACT_PATH)),
             ),
-            complete=False,
+            complete=True,
             notes=(*notes, *risk_notes(candidate)),
         )
 

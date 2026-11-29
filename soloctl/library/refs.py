@@ -1,9 +1,11 @@
 """Artifact references shared by tags and collections (WP4 item 5).
 
 A reference is `<kind>/<filename>` (e.g. `scripts/foo.sh`). It doesn't name
-a state directory: collision resolution already treats a name as taken in
-`drafts/<kind>/` *and* `approved/<kind>/`, so the reference names at most
-one live artifact and survives approval moving the file.
+a state directory: collision resolution treats a name as taken in
+`drafts/<kind>/`, `approved/<kind>/`, `revoked/<kind>/` and
+`superseded/<kind>/`, so the reference names at most one artifact and
+survives approval, revocation and supersession moving the file (each move
+keeps the name and the `compiled:` stamp).
 
 Each stored reference also carries the artifact's `compiled:` header value,
 its *generation stamp*. If a name is reused by a later compile (the old file
@@ -27,28 +29,35 @@ from ..errors import (
     UnknownArtifactError,
 )
 from .atomic import atomic_write_text
-from .paths import APPROVED, ARTIFACT_KINDS, ARTIFACTS, DRAFTS, LibraryPaths
+from .paths import (
+    APPROVED, ARTIFACT_KINDS, ARTIFACTS, DRAFTS, REVOKED, SUPERSEDED, LibraryPaths,
+)
 
 __all__ = [
     "NAME_RX", "REF_RX", "ArtifactRef", "Status", "validate_name",
-    "parse_artifact_arg", "locate", "read_compiled_stamp", "capture",
+    "parse_artifact_arg", "locate", "locate_retired", "read_compiled_stamp",
+    "capture",
     "status_of", "require_library", "load_json_doc", "write_json_doc", "corrupt",
 ]
 
 NAME_RX = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 REF_RX = re.compile(
     rf"^({'|'.join(ARTIFACT_KINDS)})/([a-z0-9][a-z0-9_-]*\.[a-z0-9]+)$")
-_STATES = (DRAFTS, APPROVED)
-_STATE_PREFIX_RX = re.compile(rf"^{ARTIFACTS}/(?:{DRAFTS}|{APPROVED})/(.+)$")
+_STATES = (DRAFTS, APPROVED, REVOKED, SUPERSEDED)
+_STATE_PREFIX_RX = re.compile(
+    rf"^{ARTIFACTS}/(?:{DRAFTS}|{APPROVED}|{REVOKED}|{SUPERSEDED})/(.+)$")
 
 _HEADER_STAMP_RX = re.compile(r"^(?:#|--)\s+compiled:\s+(\S.*?)\s*$")
 _FRONT_STAMP_RX = re.compile(r"^compiled:\s*(\S.*?)\s*$")
 _HEADER_SCAN_LINES = 40
 
-# draft / approved: the file is there with the stored stamp. stale: a file
-# is there under a different stamp. missing: no file in drafts/ or approved/
-# (deleted, or revoked/superseded once WP5 moves files there).
-Status = Literal["draft", "approved", "stale", "missing"]
+# draft / approved / revoked / superseded: the file is in that state
+# directory with the stored stamp. stale: a file is there under a different
+# stamp. missing: no file in any state directory (deleted by hand).
+# approved/revoked/superseded are read from the folders, which are
+# projections of the S2-1 records (WP5b); this module stays contract-free and
+# never reads the records themselves.
+Status = Literal["draft", "approved", "revoked", "superseded", "stale", "missing"]
 
 
 @dataclass(frozen=True)
@@ -73,8 +82,8 @@ def parse_artifact_arg(paths: LibraryPaths, arg: str) -> str:
     """Normalize a user-supplied artifact to a reference. Accepts the short
     form (`scripts/foo.sh`), the library-relative path `compile` prints
     (`artifacts/drafts/scripts/foo.sh`), or a filesystem path inside
-    `drafts/<kind>/` or `approved/<kind>/`. Doesn't require the file to
-    exist."""
+    `drafts/<kind>/`, `approved/<kind>/`, `revoked/<kind>/` or
+    `superseded/<kind>/`. Doesn't require the file to exist."""
     if REF_RX.match(arg):
         return arg
     m = _STATE_PREFIX_RX.match(arg)
@@ -110,6 +119,26 @@ def locate(paths: LibraryPaths, ref: str) -> tuple[Literal["draft", "approved"],
         raise AmbiguousArtifactError(
             f"{ref} exists in both {DRAFTS}/ and {APPROVED}/; the library allows "
             f"one of each name — remove or rename one copy by hand")
+    return found[0] if found else None
+
+
+def locate_retired(paths: LibraryPaths, ref: str
+                   ) -> tuple[Literal["revoked", "superseded"], Path] | None:
+    """Where a revoked or superseded artifact's projection lives, or None.
+    Same refusals as `locate`: a symlink out of the library, or the same
+    name in both directories (a broken invariant), is refused."""
+    if not REF_RX.match(ref):
+        raise UnknownArtifactError(f"malformed artifact reference {ref!r}")
+    kind, filename = ref.split("/")
+    candidates: list[tuple[Literal["revoked", "superseded"], Path]] = [
+        ("revoked", paths.resolve(ARTIFACTS, REVOKED, kind, filename)),
+        ("superseded", paths.resolve(ARTIFACTS, SUPERSEDED, kind, filename)),
+    ]
+    found = [(state, p) for state, p in candidates if p.is_file()]
+    if len(found) > 1:
+        raise AmbiguousArtifactError(
+            f"{ref} exists in both {REVOKED}/ and {SUPERSEDED}/; the library "
+            f"allows one of each name — remove one copy by hand")
     return found[0] if found else None
 
 
@@ -160,7 +189,9 @@ def capture(paths: LibraryPaths, arg: str) -> ArtifactRef:
 
 
 def status_of(paths: LibraryPaths, item: ArtifactRef) -> Status:
-    where = locate(paths, item.ref)
+    where: tuple[Status, Path] | None = locate(paths, item.ref)
+    if where is None:
+        where = locate_retired(paths, item.ref)
     if where is None:
         return "missing"
     return where[0] if read_compiled_stamp(where[1]) == item.compiled else "stale"

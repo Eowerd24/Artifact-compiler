@@ -8,8 +8,9 @@ clock, never look at the library); everything stateful lives here:
 
   - **Collision resolution** against the library: a draft never overwrites
     anything. The emitter's `propose_filename()` is the starting point; if
-    that name is taken in `drafts/<kind>/` or `approved/<kind>/` (or by an
-    earlier draft in the same run), the coordinator retries with
+    that name is taken in `drafts/<kind>/`, `approved/<kind>/`,
+    `revoked/<kind>/` or `superseded/<kind>/` (or by an earlier draft in
+    the same run), the coordinator retries with
     `<name>-2`, `<name>-3`, ... by handing the emitter a candidate whose
     `name_proposal` carries the suffix. The emitter then derives the
     filename *and* the header's `name:` line from it, so they always agree,
@@ -50,7 +51,7 @@ from ..emitters.registry import EmitterRegistry, registry_from_config
 from ..errors import LibraryError, SecretDetected
 from ..ledger import load_scrub_patterns, now_iso, scan_text_for_secret
 from ..library.atomic import atomic_write_text
-from ..library.paths import APPROVED, ARTIFACTS, DRAFTS, LibraryPaths
+from ..library.paths import APPROVED, ARTIFACTS, DRAFTS, REVOKED, SUPERSEDED, LibraryPaths
 from ..transcript.models import Transcript
 from ..transcript.parse import parse_transcript
 from .classify import SUPPORTED_LANGUAGES
@@ -199,10 +200,16 @@ class _Plan:
     rendered: str
 
 
-def _kind_dirs(paths: LibraryPaths, artifact_type: ArtifactType) -> tuple[Path, Path]:
+def _kind_dirs(paths: LibraryPaths, artifact_type: ArtifactType
+               ) -> tuple[Path, tuple[Path, ...]]:
+    """drafts/<kind>/, plus every other state directory whose names are
+    taken: approved/, revoked/ and superseded/ (WP5b). A revoked or
+    superseded name is never reused, so a tag, collection or verification
+    result keyed on it can't silently start naming a different artifact."""
     kind = KIND_DIRS[artifact_type]
     return (paths.resolve(ARTIFACTS, DRAFTS, kind),
-            paths.resolve(ARTIFACTS, APPROVED, kind))
+            tuple(paths.resolve(ARTIFACTS, state, kind)
+                  for state in (APPROVED, REVOKED, SUPERSEDED)))
 
 
 def _with_suffix(candidate: ArtifactCandidate, n: int) -> ArtifactCandidate:
@@ -214,14 +221,16 @@ def _with_suffix(candidate: ArtifactCandidate, n: int) -> ArtifactCandidate:
 def _free_name(paths: LibraryPaths, emitter: ArtifactEmitter,
                candidate: ArtifactCandidate, claimed: Collection[Path],
                start: int) -> tuple[int, ArtifactCandidate, Path]:
-    """First `<name>[-N]` (N >= start) whose filename is free in both
-    drafts/<kind>/ and approved/<kind>/ and not claimed earlier in this run."""
-    drafts_dir, approved_dir = _kind_dirs(paths, emitter.artifact_type)
+    """First `<name>[-N]` (N >= start) whose filename is free in drafts/,
+    approved/, revoked/ and superseded/ `<kind>/` and not claimed earlier in
+    this run."""
+    drafts_dir, taken_dirs = _kind_dirs(paths, emitter.artifact_type)
     for n in range(start, MAX_COLLISION_SUFFIX + 1):
         resolved = _with_suffix(candidate, n)
         filename = emitter.propose_filename(resolved)
         dest = drafts_dir / filename
-        if dest in claimed or dest.exists() or (approved_dir / filename).exists():
+        if (dest in claimed or dest.exists()
+                or any((d / filename).exists() for d in taken_dirs)):
             continue
         return n, resolved, dest
     raise LibraryError(

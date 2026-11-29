@@ -1,0 +1,838 @@
+"""WP5b edge: approval, manual confirmation, revocation and supersession
+through the S2-1 records (roadmap step 20).
+
+The S2-1 canonical records under `canonical/artifact-compiler/` are the
+approval authority (operator-locked 2026-11-29). `approved/<kind>/`,
+`revoked/<kind>/` and `superseded/<kind>/` are projections of them, written
+here after the records. This is the only module outside the port itself
+that imports `artifact_port`/`artifact_store`; the compile core, tags,
+collections and `soloctl verify` stay contract-free.
+
+    soloctl lib approve <draft> [--supersedes <approved>]
+      gates (nothing written on refusal):
+        operator_actor_id configured · scripts/ only · a draft · the
+        `verify-with:` line filled in · a `soloctl verify` result current
+        for the file's sha256, stamp and plan
+      records (through ArtifactPort unless noted):
+        create_script_revision (content = the verified draft bytes)
+        artifact_store.record_verification (edge; the port has no such
+          method): passed -> passed, failed -> failed, inconclusive -> pending
+        refuse here unless passed (records stay; exit 7 in the CLI)
+        approve_revision(approved)
+        with --supersedes: approve_revision(revoked) on the old revision,
+          and withdraw_publication if it was published
+      projections: approved/<kind>/<name> = revision content with only the
+        `review:` line rewritten; the draft is removed; with --supersedes the
+        old file moves to superseded/<kind>/<name>
+
+    soloctl lib confirm <approved>   manual verification
+      artifact_store.record_verification(passed, evidence scope "manual"),
+      then the projection's review line says approved-verified
+
+    soloctl lib revoke <approved> --reason TEXT
+      approve_revision(revoked) + withdraw_publication if published; the file
+      moves to revoked/<kind>/<name>
+
+How soloctl's labels map onto the records (no state is invented):
+
+    approved-unverified  latest approval `approved`, latest verification
+                         `passed` with evidence.soloctl.scope == "automatic"
+    approved-verified    latest approval `approved`, latest verification
+                         `passed` with evidence.soloctl.scope == "manual"
+    revoked              latest approval `revoked`
+    superseded           latest approval `revoked`, and a later revision of
+                         the same `art_` artifact has an `approved` approval
+
+ucc.verification has no automatic/manual distinction, so the scope lives in
+the free-form `evidence` object; a reader that doesn't know soloctl's
+convention sees two `passed` records (flagged in HANDOFF_NOTES.md).
+
+A projection names its revision in its review line. Every command that
+reads one re-derives the expected bytes from the records (the revision's
+hash-checked content with the review line those records imply) and refuses
+on any difference, so a hand-edited or copied file never acts as authority.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal, TypeVar
+
+from ucc_contracts.ports import PortResult, RefusalCode
+from ucc_contracts.schema import SchemaValidationError
+
+from .artifact_port import SoloctlArtifactPort
+from .artifact_store import ArtifactRecordStore, ArtifactStoreRefusal
+from .config import SoloctlConfig
+from .emitters.base import DRAFT_REVIEW_LINE, PLACEHOLDER
+from .errors import (
+    ApprovalStateError, LibraryError, MissingOperatorActorError,
+    ProjectionMismatchError, RecordRefusedError, RecordStateError,
+    UnknownArtifactError, UnsupportedApprovalKindError,
+    VerificationNotCurrentError, VerificationNotPassedError,
+    VerifyWithPlaceholderError,
+)
+from .library.atomic import atomic_write_bytes
+from .library.paths import APPROVED, REVOKED, SUPERSEDED, LibraryPaths
+from .library.refs import (
+    load_json_doc, locate, locate_retired, parse_artifact_arg, read_compiled_stamp,
+)
+from .verification.service import RECORD_SCHEMA, candidate_for, plan_for, record_path
+
+__all__ = [
+    "APPROVABLE_KIND", "MEDIA_TYPES", "EXIT_NOT_PASSED", "Label",
+    "ApprovalOutcome", "ConfirmOutcome", "RevokeOutcome", "StatusOutcome",
+    "approve_artifact", "confirm_artifact", "revoke_artifact", "artifact_status",
+    "review_value", "render_projection",
+]
+
+# The only kind the vendored ucc.artifact (v0.3.0, artifact_type "script")
+# can hold. Prompts and runbooks stay drafts (operator-locked 2026-11-29).
+APPROVABLE_KIND = "scripts"
+
+# Content-manifest media types by extension. Every scripts/ extension a
+# built-in emitter produces must be here (tests check it).
+MEDIA_TYPES = {
+    ".sh": "text/x-shellscript",
+    ".py": "text/x-python",
+    ".ps1": "text/x-powershell",
+    ".sql": "application/sql",
+}
+
+# CLI exit code when `lib approve` recorded a failed/pending verification and
+# refused to approve. 1 stays "refused, nothing written".
+EXIT_NOT_PASSED = 7
+
+Label = Literal["approved-unverified", "approved-verified", "revoked", "superseded"]
+_APPROVED_LABELS = ("approved-unverified", "approved-verified")
+_VERDICT_TO_STATE = {"passed": "passed", "failed": "failed", "inconclusive": "pending"}
+_REASON_MAX = 4096       # ucc.approval / ucc.verification `reason` maxLength
+_HEADER_SCAN_LINES = 40
+_FIELD_RX = re.compile(r"^(?P<prefix>#|--) (?P<key>[a-z][a-z-]*):[ \t]*(?P<value>.*?)[ \t]*$")
+_REV = r"rev_[0-9A-HJKMNP-TV-Z]{26}"
+_REVIEW_RX = re.compile(
+    rf"^(?:APPROVED (?P<approved>approved-unverified|approved-verified) (?P<a_rev>{_REV})"
+    rf"|REVOKED (?P<r_rev>{_REV})"
+    rf"|SUPERSEDED (?P<s_rev>{_REV}) by (?P<succ>{_REV}))(?: |$)")
+
+T = TypeVar("T")
+
+
+# ---------------------------------------------------------------------------
+# Outcomes
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class SupersedeOutcome:
+    ref: str
+    revision_id: str
+    revocation_id: str                      # the `revoked` ucc.approval
+    withdrawn_publication_id: str | None
+    projection: Path
+
+
+@dataclass(frozen=True)
+class ApprovalOutcome:
+    ref: str
+    artifact_id: str
+    revision_id: str
+    verification_id: str
+    approval_id: str
+    label: Label
+    projection: Path
+    relative_projection: Path
+    executable: bool
+    superseded: SupersedeOutcome | None
+
+
+@dataclass(frozen=True)
+class ConfirmOutcome:
+    ref: str
+    revision_id: str
+    verification_id: str | None             # None when the records already said so
+    label: Label
+    projection: Path
+    recorded: bool
+    reprojected: bool
+
+
+@dataclass(frozen=True)
+class RevokeOutcome:
+    ref: str
+    revision_id: str
+    revocation_id: str
+    withdrawn_publication_id: str | None
+    projection: Path
+    relative_projection: Path
+
+
+@dataclass(frozen=True)
+class StatusOutcome:
+    ref: str
+    folder: Literal["draft", "approved", "revoked", "superseded"]
+    label: Label | None                     # None for a draft (not a record)
+    artifact_id: str | None
+    revision_id: str | None
+    approval_state: str | None
+    verification_state: str | None
+    verification_scope: str | None
+    superseded_by: str | None
+    path: Path
+
+
+@dataclass(frozen=True)
+class _Binding:
+    """A projection file checked against the records it names."""
+    ref: str
+    path: Path
+    claimed: Label
+    successor: str | None
+    revision: dict[str, Any]
+    artifact: dict[str, Any]
+    content: bytes
+
+
+@dataclass(frozen=True)
+class _RecordsView:
+    label: Label | None
+    approval: dict[str, Any] | None
+    verification: dict[str, Any] | None
+    successor: str | None
+
+
+# ---------------------------------------------------------------------------
+# Review line: the one header line approval may rewrite
+# ---------------------------------------------------------------------------
+def review_value(label: Label, revision_id: str, *, successor: str | None = None) -> str:
+    """The `review:` value a projection carries for a label. Deterministic
+    from the records, so a projection can always be rebuilt and checked."""
+    if label == "approved-unverified":
+        return (f"APPROVED approved-unverified {revision_id} — automatic checks "
+                f"passed; manual verification pending (`soloctl lib confirm`)")
+    if label == "approved-verified":
+        return f"APPROVED approved-verified {revision_id} — manually confirmed"
+    if label == "revoked":
+        return f"REVOKED {revision_id} — do not execute"
+    if successor is None:
+        raise ValueError("a superseded review line needs the successor revision")
+    return f"SUPERSEDED {revision_id} by {successor} — do not execute"
+
+
+def _header_fields(text: str) -> dict[str, list[tuple[int, str, str]]]:
+    """`key -> [(line index, comment prefix, value)]` for a script's comment
+    header: an optional shebang, then `# key: value` (or `-- key: value`)
+    lines up to the first line that isn't one. Body lines never count."""
+    fields: dict[str, list[tuple[int, str, str]]] = {}
+    lines = text.split("\n")[:_HEADER_SCAN_LINES]
+    start = 1 if lines and lines[0].startswith("#!") else 0
+    for i in range(start, len(lines)):
+        m = _FIELD_RX.match(lines[i])
+        if not m:
+            break
+        fields.setdefault(m.group("key"), []).append((i, m.group("prefix"), m.group("value")))
+    return fields
+
+
+def _one_field(text: str, key: str, where: str) -> tuple[int, str, str] | None:
+    found = _header_fields(text).get(key, [])
+    if len(found) > 1:
+        raise ProjectionMismatchError(
+            f"{where} has {len(found)} `{key}:` header lines; expected one")
+    return found[0] if found else None
+
+
+def render_projection(content: bytes, value: str, *, where: str = "revision content") -> bytes:
+    """`content` (a revision's bytes: the verified draft, whose review line is
+    the DRAFT line) with only that review line replaced by `value`."""
+    if "\n" in value or "\r" in value:
+        raise ValueError("a review value must be one line")
+    text = content.decode("utf-8")
+    field = _one_field(text, "review", where)
+    if field is None or field[2] != DRAFT_REVIEW_LINE:
+        raise ProjectionMismatchError(
+            f"{where} has no DRAFT `review:` header line to rewrite")
+    index, prefix, _ = field
+    lines = text.split("\n")
+    lines[index] = f"{prefix} {'review:':<13}{value}"
+    return "\n".join(lines).encode("utf-8")
+
+
+def _parse_review(text: str, where: str) -> tuple[Label, str, str | None]:
+    field = _one_field(text, "review", where)
+    m = _REVIEW_RX.match(field[2]) if field else None
+    if m is None:
+        raise ProjectionMismatchError(
+            f"{where} has no review line naming a revision; it isn't a soloctl "
+            f"projection of the S2-1 records")
+    if m.group("approved"):
+        label: Label = m.group("approved")      # type: ignore[assignment]
+        return label, m.group("a_rev"), None
+    if m.group("r_rev"):
+        return "revoked", m.group("r_rev"), None
+    return "superseded", m.group("s_rev"), m.group("succ")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def _require_actor(config: SoloctlConfig) -> str:
+    if config.operator_actor_id is None:
+        raise MissingOperatorActorError(
+            "no operator_actor_id in soloctl.toml: record-writing commands need "
+            "your canonical actor ID as `created_by`. Add a line like\n"
+            '  operator_actor_id = "act_…"   # 26 Crockford base32 characters\n'
+            "with the actor ID you were issued; soloctl never generates one. "
+            "Nothing was written.")
+    return config.operator_actor_id
+
+
+def _require_script(ref: str) -> None:
+    kind = ref.split("/")[0]
+    if kind != APPROVABLE_KIND:
+        raise UnsupportedApprovalKindError(
+            f"{ref} can't be approved: the vendored ucc-contracts v0.3.0 "
+            f"`ucc.artifact` allows only `artifact_type: \"script\"`, so only "
+            f"{APPROVABLE_KIND}/… can become S2-1 records. {kind}/… stay drafts "
+            f"(they can still be verified, tagged and collected) until a "
+            f"re-vendored contract adds their type. Nothing was written.")
+
+
+def _require_library(paths: LibraryPaths) -> None:
+    for state in (APPROVED, REVOKED, SUPERSEDED):
+        if not paths.kind_dir(state, APPROVABLE_KIND).is_dir():
+            raise LibraryError(
+                f"no {paths.kind_dir(state, APPROVABLE_KIND)}; run 'soloctl init "
+                f"--library {paths.root}' first (it is idempotent and adds the "
+                f"per-kind revoked/ and superseded/ directories)")
+
+
+def _port_value(result: PortResult, what: str) -> dict[str, Any]:
+    if not result.ok or result.value is None:
+        code = result.refusal_code.value if result.refusal_code else "unknown"
+        raise RecordRefusedError(
+            f"{what} refused [{code}]: {result.message}",
+            refusal_code=code, retryable=result.retryable)
+    return result.value
+
+
+def _store(what: str, fn: Callable[[], T]) -> T:
+    """Run a record-store call, turning its typed refusals into ours."""
+    try:
+        return fn()
+    except ArtifactStoreRefusal as exc:
+        raise RecordRefusedError(
+            f"{what} refused [{exc.code.value}]: {exc}",
+            refusal_code=exc.code.value, retryable=exc.retryable) from exc
+    except SchemaValidationError as exc:
+        raise RecordRefusedError(
+            f"{what} refused [{RefusalCode.VALIDATION_ERROR.value}]: a record "
+            f"failed schema validation: {exc}",
+            refusal_code=RefusalCode.VALIDATION_ERROR.value) from exc
+
+
+def _reason(text: str) -> str:
+    return text if len(text) <= _REASON_MAX else text[:_REASON_MAX - 1] + "…"
+
+
+def _mode(source_mode: int, *, executable: bool) -> int:
+    """Permission bits for a projection: the source file's, with execute
+    added wherever read is set (approved and executable), or removed."""
+    bits = source_mode & 0o777
+    return bits | ((bits & 0o444) >> 2) if executable else bits & ~0o111
+
+
+def _read_text(path: Path) -> tuple[bytes, str]:
+    try:
+        data = path.read_bytes()
+        return data, data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LibraryError(f"cannot read artifact {path}: {exc}") from exc
+
+
+def _move(source: Path, dest: Path, data: bytes, *, mode: int) -> None:
+    """Write the projection at `dest` (never over an existing file), then
+    remove `source`. A crash in between leaves both, which `locate` refuses
+    as ambiguous, so nothing is lost and nothing is silently picked."""
+    atomic_write_bytes(dest, data, exist_ok=False, mode=mode)
+    source.unlink()
+
+
+def _require_free(dest: Path) -> None:
+    """Checked before any record is written, so an occupied destination
+    never leaves records and folders disagreeing."""
+    if dest.exists():
+        raise ApprovalStateError(
+            f"{dest} already exists, so the projection can't be written there; "
+            f"a name is never reused. Move that file away by hand. Nothing was "
+            f"written.")
+
+
+def _sha256(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Records: labels and projection binding
+# ---------------------------------------------------------------------------
+def _records_view(store: ArtifactRecordStore, revision: dict[str, Any]) -> _RecordsView:
+    approvals = _store("reading approvals", lambda: store.approvals_for(revision["id"]))
+    verifications = _store("reading verifications",
+                           lambda: store.verifications_for(revision["id"]))
+    approval = approvals[-1] if approvals else None
+    verification = verifications[-1] if verifications else None
+    if approval is None:
+        return _RecordsView(None, None, verification, None)
+    if approval["approval_state"] == "approved":
+        if verification is None or verification["verification_state"] != "passed":
+            state = verification["verification_state"] if verification else "absent"
+            raise RecordStateError(
+                f"revision {revision['id']} has an active approval but its latest "
+                f"verification is {state!r}; soloctl doesn't map that onto "
+                f"approved-unverified/approved-verified. Inspect "
+                f"canonical/artifact-compiler/ by hand.")
+        manual = _scope(verification) == "manual"
+        return _RecordsView("approved-verified" if manual else "approved-unverified",
+                            approval, verification, None)
+    # approval_state == "revoked" (the schema allows nothing else)
+    later = [r for r in _store("reading revisions",
+                               lambda: store.revisions_of(revision["artifact_id"]))
+             if (r["created_at"], r["id"]) > (revision["created_at"], revision["id"])]
+    for candidate in later:
+        if any(a["approval_state"] == "approved" for a in
+               _store("reading approvals", lambda: store.approvals_for(candidate["id"]))):
+            return _RecordsView("superseded", approval, verification, candidate["id"])
+    return _RecordsView("revoked", approval, verification, None)
+
+
+def _scope(verification: dict[str, Any] | None) -> str | None:
+    if verification is None:
+        return None
+    soloctl = verification.get("evidence", {}).get("soloctl")
+    scope = soloctl.get("scope") if isinstance(soloctl, dict) else None
+    return scope if isinstance(scope, str) else None
+
+
+def _bind(port: SoloctlArtifactPort, ref: str, path: Path) -> _Binding:
+    """Check the projection at `path` against the revision its review line
+    names: the revision's one content file must be the ref itself
+    (`scripts/<filename>`, the content path `lib approve` writes), and the
+    file must equal that content with the review line its claimed label
+    implies. The artifact's title is the ref of its first approved revision
+    and isn't a binding: a superseding revision has its own ref."""
+    data, text = _read_text(path)
+    claimed, revision_id, successor = _parse_review(text, str(path))
+    value = _port_value(port.get_revision({"revision_id": revision_id}),
+                        f"reading revision {revision_id}")
+    revision, manifest = value["revision"], value["manifest"]
+    store = port.records
+    artifact = _store("reading the artifact",
+                      lambda: store.get_artifact(revision["artifact_id"]))
+    entries = [entry["path"] for entry in manifest["entries"]]
+    if entries != [ref]:
+        raise ProjectionMismatchError(
+            f"{path} names {revision_id}, but that revision's content is "
+            f"{entries}, not {ref}; the file was copied or renamed by hand. "
+            f"The records are the authority.")
+    content = _store("reading revision content",
+                     lambda: store.read_content(revision_id, ref))
+    expected = render_projection(
+        content, review_value(claimed, revision_id, successor=successor),
+        where=f"revision {revision_id}")
+    if data != expected:
+        raise ProjectionMismatchError(
+            f"{path} differs from revision {revision_id}'s content with its "
+            f"review line; only the review line may differ from the records, "
+            f"so the file was edited by hand. Nothing was written.")
+    return _Binding(ref, path, claimed, successor, revision, artifact, content)
+
+
+def _bind_approved(port: SoloctlArtifactPort, paths: LibraryPaths, ref: str,
+                   command: str) -> _Binding:
+    where = locate(paths, ref)
+    if where is None:
+        retired = locate_retired(paths, ref)
+        if retired is not None:
+            raise ApprovalStateError(
+                f"{ref} is {retired[0]} ({retired[1]}); `soloctl lib {command}` "
+                f"acts only on approved artifacts")
+        raise UnknownArtifactError(f"no artifact {ref} in the library")
+    if where[0] != "approved":
+        raise ApprovalStateError(
+            f"{ref} is a draft, not approved: drafts aren't S2-1 records, so "
+            f"there is nothing to {command}. Approve it first with `soloctl lib "
+            f"approve {ref}`.")
+    binding = _bind(port, ref, where[1])
+    if binding.claimed not in _APPROVED_LABELS:
+        raise ProjectionMismatchError(
+            f"{where[1]} is in approved/ but its review line says {binding.claimed}")
+    return binding
+
+
+# ---------------------------------------------------------------------------
+# Gates
+# ---------------------------------------------------------------------------
+def _gate_verify_with(text: str, path: Path) -> str:
+    field = _one_field(text, "verify-with", str(path))
+    if field is None:
+        raise VerifyWithPlaceholderError(
+            f"{path} has no `verify-with:` header line; approval needs it "
+            f"(COMPILER_PLAN §2). Nothing was written.")
+    value = field[2]
+    if not value or value == PLACEHOLDER:
+        raise VerifyWithPlaceholderError(
+            f"{path}: `verify-with:` is still {PLACEHOLDER!r}. Write how you "
+            f"check this script there, re-run `soloctl verify` (editing the "
+            f"file changes its sha256), then approve. Nothing was written.")
+    return value
+
+
+def _gate_current_result(paths: LibraryPaths, ref: str, stamp: str, data: bytes,
+                         text: str) -> dict[str, Any]:
+    """The `soloctl verify` result for exactly these bytes, stamp and plan.
+    Its verdict isn't checked here: failed/inconclusive are recorded first."""
+    where = record_path(paths, ref)
+    doc = load_json_doc(where, RECORD_SCHEMA)
+    hint = f"run `soloctl verify {ref}` first. Nothing was written."
+    if doc is None:
+        raise VerificationNotCurrentError(f"no verify result for {ref}; {hint}")
+    if doc.get("ref") != ref or doc.get("compiled") != stamp:
+        raise VerificationNotCurrentError(
+            f"the verify result at {where} is for {doc.get('ref')!r} compiled "
+            f"{doc.get('compiled')!r}, not this file; {hint}")
+    if doc.get("sha256") != hashlib.sha256(data).hexdigest():
+        raise VerificationNotCurrentError(
+            f"{ref} changed since it was verified (sha256 differs); {hint}")
+    if doc.get("verdict") not in _VERDICT_TO_STATE:
+        raise VerificationNotCurrentError(
+            f"the verify result at {where} has no recognized verdict; {hint}")
+    _, plan = plan_for(ref, text)
+    required_now = sorted(c.name for c in plan.checks if c.required)
+    checks = doc.get("checks")
+    recorded = sorted(str(c.get("name")) for c in checks if isinstance(c, dict)
+                      and c.get("required") is True) if isinstance(checks, list) else None
+    complete = doc.get("plan", {}).get("complete") if isinstance(doc.get("plan"), dict) else None
+    if recorded != required_now or complete is not plan.complete:
+        raise VerificationNotCurrentError(
+            f"the verify result for {ref} was made with a different verification "
+            f"plan (required checks {recorded}, now {required_now}); {hint}")
+    return doc
+
+
+def _evidence_automatic(ref: str, result: dict[str, Any], result_rel: str) -> dict[str, Any]:
+    return {"soloctl": {
+        "scope": "automatic",
+        "result_schema": RECORD_SCHEMA,
+        "result_path": result_rel,
+        "ref": ref,
+        "compiled": result["compiled"],
+        "sha256": "sha256:" + result["sha256"],
+        "verdict": result["verdict"],
+        "verified_at": result.get("verified_at"),
+        "tool_version": result.get("tool_version"),
+        "checks": [{"name": c.get("name"), "required": c.get("required"),
+                    "status": c.get("status")}
+                   for c in result.get("checks", []) if isinstance(c, dict)],
+    }}
+
+
+# ---------------------------------------------------------------------------
+# lib approve
+# ---------------------------------------------------------------------------
+def approve_artifact(config: SoloctlConfig, artifact: str, *,
+                     supersedes: str | None = None) -> ApprovalOutcome:
+    """Approve one draft script through the S2-1 records and write its
+    approved/ projection. See the module docstring for the order."""
+    paths = LibraryPaths(config.library_root)
+    ref = parse_artifact_arg(paths, artifact)
+    _require_script(ref)
+    actor = _require_actor(config)
+    _require_library(paths)
+
+    where = locate(paths, ref)
+    if where is None:
+        retired = locate_retired(paths, ref)
+        if retired is not None:
+            raise ApprovalStateError(
+                f"{ref} is {retired[0]}; a revoked or superseded name is never "
+                f"approved again. Compile the script afresh (it gets a new name).")
+        raise UnknownArtifactError(f"no draft {ref} in {paths.drafts}")
+    if where[0] == "approved":
+        raise ApprovalStateError(f"{ref} is already approved ({where[1]})")
+    draft = where[1]
+    data, text = _read_text(draft)
+    stamp = read_compiled_stamp(draft)
+    if stamp is None:
+        raise UnknownArtifactError(
+            f"{draft} has no `compiled:` header line, so it isn't a "
+            f"soloctl-compiled artifact; only compiled drafts can be approved")
+    _gate_verify_with(text, draft)
+    result = _gate_current_result(paths, ref, stamp, data, text)
+
+    port = SoloctlArtifactPort(paths.root)
+    old: tuple[_Binding, _RecordsView] | None = None
+    if supersedes is not None:
+        old_ref = parse_artifact_arg(paths, supersedes)
+        _require_script(old_ref)
+        if old_ref == ref:
+            raise ApprovalStateError(f"{ref} can't supersede itself")
+        old_binding = _bind_approved(port, paths, old_ref, "approve --supersedes")
+        old = (old_binding, _records_view(port.records, old_binding.revision))
+        if old[1].label not in _APPROVED_LABELS:
+            raise ApprovalStateError(
+                f"{old_ref}: the records say {old[1].label or 'not approved'}, so "
+                f"it can't be superseded; finish that change first")
+
+    emitter, candidate = candidate_for(ref, text)
+    filename = ref.split("/")[1]
+    media_type = MEDIA_TYPES.get(Path(filename).suffix)
+    if media_type is None:
+        raise UnknownArtifactError(f"no content media type for {ref}")
+    dest = paths.kind_dir(APPROVED, APPROVABLE_KIND) / filename
+    _require_free(dest)
+    if old is not None:
+        _require_free(paths.kind_dir(SUPERSEDED, APPROVABLE_KIND)
+                      / old[0].ref.split("/")[1])
+
+    # 1. The revision. Its content is the verified draft, byte for byte; the
+    #    key is derived from those bytes, so a retry replays it instead of
+    #    minting a second artifact/revision for the same draft.
+    target = old[0].artifact["id"] if old else None
+    request: dict[str, Any] = {
+        "created_by": actor,
+        "idempotency_key": f"soloctl:lib-approve:revision:{ref}:{result['sha256']}:"
+                           f"{target or 'new'}",
+        "content": text,
+        # The ref itself: binds the revision to `<kind>/<filename>`.
+        "content_path": ref,
+        "media_type": media_type,
+        "source_kind": "operator_input",
+        "verification_state": "pending",
+        "verification_reason": "revision created by `soloctl lib approve`; the "
+                               "`soloctl verify` result is recorded next",
+    }
+    if target is None:
+        request["title"] = ref
+    else:
+        request["artifact_id"] = target
+    created = _port_value(port.create_script_revision(request), "creating the revision")
+    revision, manifest = created["revision"], created["manifest"]
+    if [e["sha256"] for e in manifest["entries"]] != [_sha256(data)]:
+        raise RecordStateError(
+            f"revision {revision['id']}'s content hash doesn't match the verified "
+            f"bytes of {ref}; refusing to approve it")
+
+    # 2. The verification record, at the edge (ArtifactPort has no method).
+    state = _VERDICT_TO_STATE[result["verdict"]]
+    result_rel = record_path(paths, ref).relative_to(paths.root.resolve()).as_posix()
+    reasons = "; ".join(str(r) for r in result.get("reasons", []))
+    verification = _store("recording the verification", lambda: port.records.record_verification({
+        "revision_id": revision["id"],
+        "created_by": actor,
+        "verification_state": state,
+        "evidence": _evidence_automatic(ref, result, result_rel),
+        "reason": _reason(f"soloctl verify: {result['verdict']}"
+                          + (f" — {reasons}" if reasons else "")),
+    }))
+    if state != "passed":
+        raise VerificationNotPassedError(
+            f"{ref} was not approved: its verify result is {result['verdict']}, "
+            f"recorded as ucc.verification {verification['id']} "
+            f"({state}) on revision {revision['id']}. Fix the cause (for "
+            f"inconclusive, install the missing tool), re-run `soloctl verify`, "
+            f"then approve again; the same revision is reused.",
+            verdict=result["verdict"], verification_state=state,
+            revision_id=revision["id"], verification_id=verification["id"])
+
+    # 3. The approval.
+    approval = _port_value(port.approve_revision({
+        "revision_id": revision["id"],
+        "created_by": actor,
+        "idempotency_key": f"soloctl:lib-approve:approve:{revision['id']}",
+        "approval_state": "approved",
+        "reason": f"approved with `soloctl lib approve {ref}`",
+    }), "approving the revision")
+
+    superseded: SupersedeOutcome | None = None
+    retire: tuple[_Binding, bytes, int] | None = None
+    if old is not None:
+        binding = old[0]
+        old_rev = binding.revision["id"]
+        revocation = _port_value(port.approve_revision({
+            "revision_id": old_rev,
+            "created_by": actor,
+            "idempotency_key": f"soloctl:lib-approve:supersede:{old_rev}:{revision['id']}",
+            "approval_state": "revoked",
+            "reason": f"superseded by {revision['id']} ({ref})",
+        }), "revoking the superseded revision")
+        withdrawn = _withdraw(port, actor, old_rev,
+                              f"superseded by {revision['id']} ({ref})")
+        old_projection = render_projection(
+            binding.content, review_value("superseded", old_rev, successor=revision["id"]))
+        retire = (binding, old_projection,
+                  _mode(binding.path.stat().st_mode, executable=False))
+        superseded = SupersedeOutcome(
+            ref=binding.ref, revision_id=old_rev, revocation_id=revocation["id"],
+            withdrawn_publication_id=withdrawn,
+            projection=paths.kind_dir(SUPERSEDED, APPROVABLE_KIND) / binding.ref.split("/")[1])
+
+    # 4. Projections, after the records.
+    executable = emitter.executable(candidate)
+    projection = render_projection(
+        data, review_value("approved-unverified", revision["id"]), where=str(draft))
+    _move(draft, dest, projection, mode=_mode(draft.stat().st_mode, executable=executable))
+    if retire is not None and superseded is not None:
+        _move(retire[0].path, superseded.projection, retire[1], mode=retire[2])
+
+    return ApprovalOutcome(
+        ref=ref, artifact_id=revision["artifact_id"], revision_id=revision["id"],
+        verification_id=verification["id"], approval_id=approval["id"],
+        label="approved-unverified", projection=dest,
+        relative_projection=dest.relative_to(paths.root.resolve()),
+        executable=executable, superseded=superseded)
+
+
+def _withdraw(port: SoloctlArtifactPort, actor: str, revision_id: str,
+              reason: str) -> str | None:
+    """Withdraw the revision's execution publication, if it has a live one.
+    `lib approve` never publishes, so usually there is none."""
+    publication = _store("reading publications",
+                         lambda: port.records.publication_for(revision_id, "execution"))
+    if publication is None or publication["publication_state"] != "published":
+        return None
+    withdrawn = _port_value(port.withdraw_publication({
+        "publication_id": publication["id"],
+        "created_by": actor,
+        "idempotency_key": f"soloctl:lib-withdraw:{publication['id']}",
+        "reason": reason,
+    }), "withdrawing the publication")
+    return str(withdrawn["id"])
+
+
+# ---------------------------------------------------------------------------
+# lib confirm (manual verification)
+# ---------------------------------------------------------------------------
+def confirm_artifact(config: SoloctlConfig, artifact: str, *,
+                     note: str | None = None) -> ConfirmOutcome:
+    """Record the operator's manual verification of an approved script
+    (approved-unverified -> approved-verified, roadmap rules 10-13)."""
+    paths = LibraryPaths(config.library_root)
+    ref = parse_artifact_arg(paths, artifact)
+    _require_script(ref)
+    actor = _require_actor(config)
+    _require_library(paths)
+    port = SoloctlArtifactPort(paths.root)
+    binding = _bind_approved(port, paths, ref, "confirm")
+    view = _records_view(port.records, binding.revision)
+    rev = binding.revision["id"]
+
+    verification_id: str | None = None
+    recorded = False
+    if view.label == "approved-unverified":
+        verification = _store("recording the manual verification",
+                              lambda: port.records.record_verification({
+            "revision_id": rev,
+            "created_by": actor,
+            "verification_state": "passed",
+            "evidence": {"soloctl": {
+                "scope": "manual",
+                "ref": ref,
+                "sha256": _sha256(binding.content),
+                "approval_id": view.approval["id"] if view.approval else None,
+                "note": note,
+            }},
+            "reason": _reason(note or "manually verified by the operator "
+                                      "(`soloctl lib confirm`)"),
+        }))
+        verification_id, recorded = verification["id"], True
+    elif view.label != "approved-verified":
+        raise ApprovalStateError(
+            f"{ref}: the records say {view.label or 'not approved'}, so there is "
+            f"nothing to confirm (the file in approved/ is stale; `soloctl lib "
+            f"revoke` finishes an interrupted revocation)")
+
+    reprojected = binding.claimed != "approved-verified"
+    if reprojected:
+        atomic_write_bytes(
+            binding.path,
+            render_projection(binding.content, review_value("approved-verified", rev)),
+            mode=binding.path.stat().st_mode & 0o777)
+    return ConfirmOutcome(ref=ref, revision_id=rev, verification_id=verification_id,
+                          label="approved-verified", projection=binding.path,
+                          recorded=recorded, reprojected=reprojected)
+
+
+# ---------------------------------------------------------------------------
+# lib revoke
+# ---------------------------------------------------------------------------
+def revoke_artifact(config: SoloctlConfig, artifact: str, *, reason: str) -> RevokeOutcome:
+    """Revoke an approved script: a `revoked` ucc.approval (and a withdrawn
+    publication, if any), then the file moves to revoked/<kind>/."""
+    paths = LibraryPaths(config.library_root)
+    ref = parse_artifact_arg(paths, artifact)
+    _require_script(ref)
+    if not reason.strip() or "\n" in reason:
+        raise ApprovalStateError("revocation needs a one-line --reason")
+    actor = _require_actor(config)
+    _require_library(paths)
+    port = SoloctlArtifactPort(paths.root)
+    # Revoking is the safe direction, so the records' current label isn't a
+    # gate (an odd verification state never blocks a revocation); the file
+    # must still be a faithful approved projection.
+    binding = _bind_approved(port, paths, ref, "revoke")
+    rev = binding.revision["id"]
+    dest = paths.kind_dir(REVOKED, APPROVABLE_KIND) / ref.split("/")[1]
+    _require_free(dest)
+    # The records may already say revoked (an interrupted earlier revoke):
+    # the same key and reason replay that record instead of adding another.
+    revocation = _port_value(port.approve_revision({
+        "revision_id": rev,
+        "created_by": actor,
+        "idempotency_key": f"soloctl:lib-revoke:{rev}",
+        "approval_state": "revoked",
+        "reason": _reason(reason),
+    }), "revoking the approval")
+    withdrawn = _withdraw(port, actor, rev, reason)
+    _move(binding.path, dest,
+          render_projection(binding.content, review_value("revoked", rev)),
+          mode=_mode(binding.path.stat().st_mode, executable=False))
+    return RevokeOutcome(ref=ref, revision_id=rev, revocation_id=revocation["id"],
+                         withdrawn_publication_id=withdrawn, projection=dest,
+                         relative_projection=dest.relative_to(paths.root.resolve()))
+
+
+# ---------------------------------------------------------------------------
+# lib status
+# ---------------------------------------------------------------------------
+def artifact_status(config: SoloctlConfig, artifact: str) -> StatusOutcome:
+    """What the records say about an artifact, checked against its
+    projection. Read-only; needs no actor ID."""
+    paths = LibraryPaths(config.library_root)
+    ref = parse_artifact_arg(paths, artifact)
+    where: tuple[Any, Path] | None = locate(paths, ref) or locate_retired(paths, ref)
+    if where is None:
+        raise UnknownArtifactError(f"no artifact {ref} in the library")
+    folder, path = where
+    if folder == "draft":
+        return StatusOutcome(ref, "draft", None, None, None, None, None, None, None, path)
+    _require_script(ref)
+    port = SoloctlArtifactPort(paths.root)
+    binding = _bind(port, ref, path)
+    view = _records_view(port.records, binding.revision)
+    expected = {"approved": _APPROVED_LABELS, "revoked": ("revoked",),
+                "superseded": ("superseded",)}[folder]
+    if view.label != binding.claimed or binding.claimed not in expected or (
+            view.successor != binding.successor):
+        raise ProjectionMismatchError(
+            f"{path} says {binding.claimed} but the records say "
+            f"{view.label or 'not approved'}; the records are the authority "
+            f"(an interrupted command can leave this; re-run it)")
+    return StatusOutcome(
+        ref=ref, folder=folder, label=view.label,
+        artifact_id=binding.artifact["id"], revision_id=binding.revision["id"],
+        approval_state=view.approval["approval_state"] if view.approval else None,
+        verification_state=(view.verification["verification_state"]
+                            if view.verification else None),
+        verification_scope=_scope(view.verification),
+        superseded_by=view.successor, path=path)
+

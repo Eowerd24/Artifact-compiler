@@ -89,6 +89,7 @@ table (D1–D6) or its conflict-resolution table.
   **no** event — including the secret-refusal path (the `_log_import_event` call stays behind
   `if not dry_run:`). A real (non-dry) refusal must still audit.
 - **Ports (S2-1):** `soloctl/artifact_port.py` implements all 7 methods over `soloctl/artifact_store.py`. Mutations require canonical actor IDs plus idempotency keys; reads return real records; eligibility refuses typed for unpublished/withdrawn/hash/verification/approval/entrypoint failures. Never fabricate an ID, hash, or state.
+- **Approval edge (WP5b):** `soloctl/approval.py` (`soloctl lib approve|confirm|revoke|status`) is the only module outside `artifact_port.py` that imports `artifact_port`/`artifact_store` (AST-tested in `tests/test_approval.py`). It mutates records through `ArtifactPort`, except `artifact_store.record_verification` (the port has no verification method). The compile core, tags, collections, `soloctl/verification/` and `config.py` stay contract-free. `approved/`, `revoked/<kind>/` and `superseded/<kind>/` are projections; see HANDOFF_NOTES.md "Work Package 5b".
 - **Events:** dual-write via `soloctl/ucc_events.py`, alongside `_log_import_event`.
 - **Idempotency (M-b, D2, done):** `soloctl/idempotent_import.py` wraps `perform_import` — opt in via
   `import --idempotency-key <key>`. Builds+validates `ucc.request`/`ucc.result`; replay returns the

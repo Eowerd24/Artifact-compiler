@@ -48,7 +48,7 @@ from .sql import header_dialect
 
 __all__ = [
     "RECORD_SCHEMA", "EMITTER_LANGUAGES", "VerifyOutcome", "emitter_for",
-    "plan_for", "record_path", "verify_artifact",
+    "candidate_for", "plan_for", "record_path", "verify_artifact",
 ]
 
 RECORD_SCHEMA = "soloctl.verification/1"
@@ -106,12 +106,13 @@ def _risk_flags(emitter: ArtifactEmitter, text: str) -> tuple[str, ...]:
     return ()
 
 
-def plan_for(ref: str, text: str) -> tuple[ArtifactEmitter, VerificationPlan]:
-    """Rebuild the plan the emitter returned when it rendered `text`."""
+def candidate_for(ref: str, text: str) -> tuple[ArtifactEmitter, ArtifactCandidate]:
+    """The emitter that produced `ref` and a transient candidate rebuilt from
+    the file, for asking the emitter about it (`verification_plan()`, and
+    `executable()` for WP5b's approved projection). Never stored. The hash
+    fields stay empty rather than invented; neither question reads them."""
     emitter = emitter_for(ref)
     lang = EMITTER_LANGUAGES[emitter.name]
-    # A transient value for `verification_plan()` only, never stored. The
-    # hash fields stay empty rather than invented; plans don't read them.
     candidate = ArtifactCandidate(
         lang=lang, body=text, body_norm="", sha256="",
         name_proposal=Path(ref).stem, description="", heading_path=(),
@@ -119,6 +120,12 @@ def plan_for(ref: str, text: str) -> tuple[ArtifactEmitter, VerificationPlan]:
         src=SourceRef(path=ref, line_start=1, line_end=text.count("\n") + 1),
         artifact_type=emitter.artifact_type, lang_raw=lang,
         dialect=header_dialect(text) if emitter.name == "sql" else None)
+    return emitter, candidate
+
+
+def plan_for(ref: str, text: str) -> tuple[ArtifactEmitter, VerificationPlan]:
+    """Rebuild the plan the emitter returned when it rendered `text`."""
+    emitter, candidate = candidate_for(ref, text)
     return emitter, emitter.verification_plan(candidate)
 
 

@@ -496,6 +496,59 @@ class ArtifactRecordStore:
                 )
         return verification, approval
 
+    # ------------------------------------------------------------------
+    # Read helpers for the WP5b edge (`soloctl/approval.py`). Additive and
+    # read-only: every record is schema-validated and must be bound to the
+    # revision (or artifact) it is filed under, as `governance()` requires.
+    # ------------------------------------------------------------------
+    def _bound_records(self, directory: Path, schema: str, revision: dict) -> list[dict]:
+        records = []
+        for path in sorted(directory.glob("*.json")):
+            doc = self._load(path, RefusalCode.DEPENDENCY_UNAVAILABLE, f"{schema} {path.name}")
+            validate_document(schema, doc)
+            if (doc["id"] != path.stem or doc["revision_id"] != revision["id"]
+                    or doc["content_hash"] != revision["content_hash"]):
+                raise ArtifactStoreRefusal(
+                    RefusalCode.SECURITY_VIOLATION,
+                    f"{schema} record {path.name} is not bound to revision {revision['id']}",
+                )
+            records.append(doc)
+        return sorted(records, key=lambda value: (value["created_at"], value["id"]))
+
+    def verifications_for(self, revision_id: str) -> list[dict]:
+        """Every verification record of the revision, oldest first (the same
+        (created_at, id) order `governance()` takes its latest from)."""
+        revision = self.get_revision(revision_id)
+        return self._bound_records(
+            self.verifications / revision["id"], "verification", revision)
+
+    def approvals_for(self, revision_id: str) -> list[dict]:
+        """Every approval record of the revision, oldest first."""
+        revision = self.get_revision(revision_id)
+        return self._bound_records(self.approvals / revision["id"], "approval", revision)
+
+    def revisions_of(self, artifact_id: str) -> list[dict]:
+        """Every revision of the artifact, oldest first."""
+        artifact_id = self._require_id(artifact_id, "art", "artifact_id")
+        found = []
+        for path in sorted(self.revisions.glob("rev_*/revision.json")):
+            revision = self.get_revision(path.parent.name)
+            if revision["artifact_id"] == artifact_id:
+                found.append(revision)
+        return sorted(found, key=lambda value: (value["created_at"], value["id"]))
+
+    def read_content(self, revision_id: str, path: str) -> bytes:
+        """One content file of the revision, after `revision_with_manifest`
+        has checked every entry's size and hash against the stored manifest."""
+        revision, manifest = self.revision_with_manifest(revision_id)
+        if path not in {entry["path"] for entry in manifest["entries"]}:
+            raise ArtifactStoreRefusal(
+                RefusalCode.ENTRYPOINT_NOT_IN_MANIFEST,
+                f"{path} is not in revision {revision_id}'s content manifest",
+            )
+        root = self.root / revision["content_reference"]["relative_path"]
+        return (root / path).read_bytes()
+
     def publication_for(self, revision_id: str, channel: str) -> dict | None:
         matches = []
         for path in self.publications.glob("pub_*.json"):

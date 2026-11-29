@@ -233,8 +233,10 @@ def test_powershell_basics():
     assert text.startswith("# name:        list-drives.ps1\n")
     assert text.endswith("\nGet-PSDrive\n")
     plan = e.verification_plan(c)
-    assert plan.complete is False                    # every check is advisory
-    assert plan.checks and not any(ch.required for ch in plan.checks)
+    # WP5b: pwsh-parse became required (operator-locked 2026-11-29), so the
+    # plan is complete; it used to be all-advisory and complete=False.
+    assert plan.complete is True
+    assert [ch.name for ch in plan.checks if ch.required] == ["pwsh-parse"]
     assert e.executable(c) is False
 
 
