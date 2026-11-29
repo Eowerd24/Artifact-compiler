@@ -25,9 +25,15 @@ UCC_EVENTS_DIR = "events"
 UCC_EVENTS_FILE = "artifact-compiler.jsonl"
 IDEMPOTENCY_DB = "idempotency.db"
 
-# Artifact-type subdirectories under drafts/ and approved/. Emitters land in
+# Artifact-type subdirectories under every state directory. Emitters land in
 # WP3/4; the directories exist from WP1 so init produces the full layout.
 ARTIFACT_KINDS = ("scripts", "prompts", "runbooks")
+
+# State directories under artifacts/, each split per kind. revoked/ and
+# superseded/ became per-kind in WP5b (operator-locked 2026-11-29) so that
+# `prompts/foo.md` and `runbooks/foo.md` can't collide there. approved/,
+# revoked/ and superseded/ are projections of the S2-1 records.
+ARTIFACT_STATES = (DRAFTS, APPROVED, REVOKED, SUPERSEDED)
 
 
 @dataclass(frozen=True)
@@ -110,10 +116,15 @@ class LibraryPaths:
         to events_file, not a disposable projection."""
         return self.resolve(IDEMPOTENCY_DB)
 
+    def kind_dir(self, state: str, kind: str) -> Path:
+        """`artifacts/<state>/<kind>/`, e.g. `artifacts/revoked/scripts`."""
+        return self.resolve(ARTIFACTS, state, kind)
+
     def required_directories(self) -> tuple[Path, ...]:
         dirs = [self.transcripts, self.artifacts]
-        for state in (DRAFTS, APPROVED):
+        for state in ARTIFACT_STATES:
+            dirs.append(self.resolve(ARTIFACTS, state))
             for kind in ARTIFACT_KINDS:
-                dirs.append(self.resolve(ARTIFACTS, state, kind))
-        dirs += [self.revoked, self.superseded, self.collections, self.verification]
+                dirs.append(self.kind_dir(state, kind))
+        dirs += [self.collections, self.verification]
         return tuple(dirs)

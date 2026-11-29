@@ -5,6 +5,7 @@ ConfigError naming the file and the offending key.
 """
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,18 @@ _KNOWN_KEYS = {
     "enabled_emitters",
     "enabled_validators",
     "manual_verification_required",
+    "operator_actor_id",
 }
+
+# The vendored ucc-contracts v0.3.0 ID form (`ucc_contracts.ids._ID_RE`)
+# with the prefix fixed to `act`. Repeated here rather than imported so
+# config stays contract-free: the compile core and `soloctl verify` load it
+# without `ucc_contracts` (tests/test_approval.py checks the two agree).
+ACTOR_ID_RX = re.compile(r"^act_[0-9A-HJKMNP-TV-Z]{26}$")
+# The placeholder HANDOFF_NOTES/README show. It is well-formed (X is a
+# Crockford character), so it is refused by value: a copied example must
+# never end up as `created_by` on a canonical record.
+PLACEHOLDER_ACTOR_ID = "act_01JXXXXXXXXXXXXXXXXXXXXXXX"
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,11 @@ class SoloctlConfig:
     enabled_emitters: tuple[str, ...] = DEFAULT_ENABLED_EMITTERS
     enabled_validators: tuple[str, ...] = DEFAULT_ENABLED_VALIDATORS
     manual_verification_required: bool = True
+    # The single operator's canonical actor ID, used as `created_by` on every
+    # S2-1 record write (operator-locked 2026-11-29). Optional; never
+    # generated, guessed or defaulted. Record-writing commands refuse
+    # without it.
+    operator_actor_id: str | None = None
 
 
 def default_config(base_dir: Path | None = None) -> SoloctlConfig:
@@ -89,6 +106,7 @@ def _parse(data: dict, cfg_path: Path, base: Path) -> SoloctlConfig:
         data, "enabled_validators", DEFAULT_ENABLED_VALIDATORS, cfg_path)
     manual_verification_required = _parse_bool(
         data, "manual_verification_required", True, cfg_path)
+    operator_actor_id = _parse_actor_id(data, cfg_path)
 
     return SoloctlConfig(
         library_root=library_root,
@@ -96,7 +114,28 @@ def _parse(data: dict, cfg_path: Path, base: Path) -> SoloctlConfig:
         enabled_emitters=enabled_emitters,
         enabled_validators=enabled_validators,
         manual_verification_required=manual_verification_required,
+        operator_actor_id=operator_actor_id,
     )
+
+
+def _parse_actor_id(data: dict, cfg_path: Path) -> str | None:
+    """`operator_actor_id`: absent means "not configured" (None). Present, it
+    must be a canonical `act_` ID; anything else is refused, never coerced."""
+    if "operator_actor_id" not in data:
+        return None
+    value = data["operator_actor_id"]
+    if not isinstance(value, str) or not ACTOR_ID_RX.match(value):
+        raise ConfigError(
+            f"{cfg_path}: 'operator_actor_id' must be a canonical actor ID: "
+            f"'act_' followed by 26 upper-case Crockford base32 characters "
+            f"(0-9, A-Z without I, L, O, U), got {value!r}. Use the actor ID "
+            f"you were issued; soloctl never generates one.")
+    if value == PLACEHOLDER_ACTOR_ID:
+        raise ConfigError(
+            f"{cfg_path}: 'operator_actor_id' is still the documentation "
+            f"placeholder {value!r}. Replace it with the actor ID you were "
+            f"issued; soloctl never generates one.")
+    return value
 
 
 def _parse_library_root(raw: object, cfg_path: Path, base: Path) -> Path:

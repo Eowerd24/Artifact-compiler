@@ -10,14 +10,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import typer
 
 from . import __version__
 from .compiler.compile import CompileOutcome, compile_transcript
 from .config import SoloctlConfig, load_config
-from .errors import IdempotencyConflict, OutcomeUnknown, SecretDetected, SoloctlError
+from .errors import (
+    IdempotencyConflict, OutcomeUnknown, RecordRefusedError, SecretDetected, SoloctlError,
+    VerificationNotPassedError,
+)
 from .importers import build_default_registry
 from .importers.base import ConversationSummary
 from .importers.registry import ImporterRegistry
@@ -33,13 +36,21 @@ from .ucc_events import emit_event
 from .verification.engine import DEFAULT_TIMEOUT
 from .verification.service import VerifyOutcome, verify_artifact
 
+if TYPE_CHECKING:
+    from .approval import ApprovalOutcome, ConfirmOutcome, RevokeOutcome, StatusOutcome
+
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Local-first artifact compiler CLI.")
 tag_app = typer.Typer(no_args_is_help=True, help="Tag compiled artifacts.")
 collection_app = typer.Typer(no_args_is_help=True,
                              help="Group compiled artifacts into named collections.")
+lib_app = typer.Typer(
+    no_args_is_help=True,
+    help="Approve, manually confirm, revoke and inspect scripts through the "
+         "S2-1 records (approved/, revoked/ and superseded/ are projections).")
 app.add_typer(tag_app, name="tag")
 app.add_typer(collection_app, name="collection")
+app.add_typer(lib_app, name="lib")
 
 SCRUB_PATTERNS_FILENAME = "scrub-patterns.toml"
 T = TypeVar("T")
@@ -241,6 +252,78 @@ def _render_verify(outcome: VerifyOutcome) -> None:
     print("  automatic verification only; manual verification is separate")
 
 
+def _render_approve(outcome: ApprovalOutcome) -> None:
+    print(f"soloctl lib approve — {outcome.ref}: {outcome.label}")
+    print(f"  artifact:     {outcome.artifact_id}")
+    print(f"  revision:     {outcome.revision_id}")
+    print(f"  verification: {outcome.verification_id} (passed)")
+    print(f"  approval:     {outcome.approval_id} (approved)")
+    print(f"  projection:   {outcome.relative_projection}"
+          f"{'  (executable)' if outcome.executable else ''}")
+    if outcome.superseded is not None:
+        old = outcome.superseded
+        print(f"  superseded:   {old.ref} ({old.revision_id}, approval {old.revocation_id} "
+              f"revoked) -> {old.projection.name} in superseded/scripts/")
+        if old.withdrawn_publication_id:
+            print(f"  withdrawn:    publication {old.withdrawn_publication_id}")
+    print("  manual verification is separate: `soloctl lib confirm "
+          f"{outcome.ref}` once you have checked it")
+
+
+def _render_confirm(outcome: ConfirmOutcome) -> None:
+    print(f"soloctl lib confirm — {outcome.ref}: {outcome.label}")
+    print(f"  revision:     {outcome.revision_id}")
+    if outcome.recorded:
+        print(f"  verification: {outcome.verification_id} (passed, manual)")
+    else:
+        print("  the records already held a manual verification")
+    if outcome.reprojected:
+        print(f"  projection:   review line updated in {outcome.projection.name}")
+    if not outcome.recorded and not outcome.reprojected:
+        print("  nothing to do")
+
+
+def _render_revoke(outcome: RevokeOutcome) -> None:
+    print(f"soloctl lib revoke — {outcome.ref}: revoked")
+    print(f"  revision:     {outcome.revision_id}")
+    print(f"  approval:     {outcome.revocation_id} (revoked)")
+    if outcome.withdrawn_publication_id:
+        print(f"  withdrawn:    publication {outcome.withdrawn_publication_id}")
+    print(f"  projection:   {outcome.relative_projection}")
+
+
+def _render_lib_status(outcome: StatusOutcome) -> None:
+    if outcome.label is None:
+        print(f"{outcome.ref}: draft (not an S2-1 record)")
+        return
+    print(f"{outcome.ref}: {outcome.label}")
+    print(f"  artifact:     {outcome.artifact_id}")
+    print(f"  revision:     {outcome.revision_id}")
+    print(f"  approval:     {outcome.approval_state}")
+    scope = f", {outcome.verification_scope}" if outcome.verification_scope else ""
+    print(f"  verification: {outcome.verification_state}{scope}")
+    if outcome.superseded_by:
+        print(f"  superseded by {outcome.superseded_by}")
+
+
+def _run_lib_op(fn: Callable[[], T]) -> T:
+    """Run a `lib` service call. Exit 1 for a refusal (with the typed
+    refusal code when the records refused), EXIT_NOT_PASSED when `approve`
+    recorded a failed/pending verification and stopped."""
+    from .approval import EXIT_NOT_PASSED
+    try:
+        return fn()
+    except VerificationNotPassedError as exc:
+        typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(EXIT_NOT_PASSED)
+    except RecordRefusedError as exc:
+        typer.secho(f"REFUSED [{exc.refusal_code}]: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    except SoloctlError as exc:
+        typer.secho(f"ERROR: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
 def _status(status: str) -> str:
     return "" if status in ("draft", "approved") else f"  ({status.upper()})"
 
@@ -391,6 +474,63 @@ def verify(
         raise typer.Exit(1)
     _render_verify(outcome)
     raise typer.Exit(VERIFY_EXIT[outcome.report.verdict])
+
+
+# --------------------------------------------------------------------------- lib
+@lib_app.command("approve")
+def lib_approve(
+    artifact: str = typer.Argument(..., help="scripts/foo.sh, or the path compile printed"),
+    supersedes: str = typer.Option(
+        None, "--supersedes",
+        help="An approved script this one replaces: its approval is revoked and "
+             "its file moves to superseded/scripts/"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Approve a draft script through the S2-1 records (approved-unverified).
+    Needs operator_actor_id, a filled-in verify-with line and a current
+    passing `soloctl verify`. Exit 0 approved, 7 verification recorded as
+    failed/pending and not approved, 1 refused."""
+    from .approval import approve_artifact
+    config = _resolve_config(library)
+    _render_approve(_run_lib_op(
+        lambda: approve_artifact(config, artifact, supersedes=supersedes)))
+
+
+@lib_app.command("confirm")
+def lib_confirm(
+    artifact: str = typer.Argument(..., help="An approved script, e.g. scripts/foo.sh"),
+    note: str = typer.Option(None, "--note", help="What you checked (kept as the reason)"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Record your manual verification of an approved script
+    (approved-unverified -> approved-verified)."""
+    from .approval import confirm_artifact
+    config = _resolve_config(library)
+    _render_confirm(_run_lib_op(lambda: confirm_artifact(config, artifact, note=note)))
+
+
+@lib_app.command("revoke")
+def lib_revoke(
+    artifact: str = typer.Argument(..., help="An approved script, e.g. scripts/foo.sh"),
+    reason: str = typer.Option(..., "--reason", help="Why it is revoked (one line)"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Revoke an approved script through the records; the file moves to
+    revoked/scripts/ and its name is never reused."""
+    from .approval import revoke_artifact
+    config = _resolve_config(library)
+    _render_revoke(_run_lib_op(lambda: revoke_artifact(config, artifact, reason=reason)))
+
+
+@lib_app.command("status")
+def lib_status(
+    artifact: str = typer.Argument(..., help="scripts/foo.sh, or a path in the library"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Show what the S2-1 records say about an artifact (read-only)."""
+    from .approval import artifact_status
+    config = _resolve_config(library)
+    _render_lib_status(_run_lib_op(lambda: artifact_status(config, artifact)))
 
 
 # --------------------------------------------------------------------------- tag

@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -34,7 +34,13 @@ Work Package 5a adds: the verification engine (`soloctl/verification/`)
 and `soloctl verify`, which runs an artifact's verification plan and
 records the result under `library/verification/`.
 
-Still **not** implemented: a compile ledger/`ucc.event`, approval of drafts, manifest/index, or rich review workflow. S2-1 provides only the minimal explicit create → approve → publish path needed by `ArtifactPort`.
+Work Package 5b adds: `soloctl lib approve|confirm|revoke|status`.
+Approval, manual verification, revocation and supersession go through the
+S2-1 records (the approval authority); `approved/`, `revoked/<kind>/` and
+`superseded/<kind>/` are projections of them. Only scripts can be approved
+for now. PowerShell's `pwsh-parse` became a required check.
+
+Still **not** implemented: a compile/verify/tag ledger event or `ucc.event`, manifest/index, publication from the CLI, or rich review workflow.
 
 ## Installation
 
@@ -60,9 +66,9 @@ library/
 ├── transcripts/
 ├── artifacts/
 │   ├── drafts/{scripts,prompts,runbooks}/
-│   ├── approved/{scripts,prompts,runbooks}/
-│   ├── revoked/
-│   └── superseded/
+│   ├── approved/{scripts,prompts,runbooks}/     # projections of the S2-1 records
+│   ├── revoked/{scripts,prompts,runbooks}/      #   (WP5b; init adds the kind
+│   └── superseded/{scripts,prompts,runbooks}/   #    directories to older libraries)
 ├── collections/
 ├── verification/
 ├── canonical/artifact-compiler/  # authoritative S2-1 records + immutable content
@@ -134,9 +140,10 @@ soloctl compile library/transcripts/2026/10/forge-provisioning.md --library ./li
 - The whole transcript, then every fence, is secret-scanned (built-ins plus
   `library/scrub-patterns.toml`) before anything is written; a match
   refuses the entire compile (exit code 2), nothing is saved.
-- Drafts never overwrite anything. If `drafts/<kind>/<name>` or
-  `approved/<kind>/<name>` exists, the draft becomes `<name>-2`, `-3`, ...
-  (Python: `_2`), and its header names the file it is actually in.
+- Drafts never overwrite anything. If `<name>` exists in `drafts/<kind>/`,
+  `approved/<kind>/`, `revoked/<kind>/` or `superseded/<kind>/`, the draft
+  becomes `<name>-2`, `-3`, ... (Python: `_2`), and its header names the
+  file it is actually in. A revoked or superseded name is never reused.
 - Every fence is accounted for: `fences: N = drafts + skipped +
   unsupported`. A fence whose emitter is disabled in `soloctl.toml` shows
   as `unsupported-emitter`, not as missing.
@@ -168,7 +175,10 @@ soloctl collection list --library ./library
 ```
 
 - An artifact is named `<kind>/<filename>` (`scripts/foo.sh`), the same
-  name in `drafts/` and `approved/`. A path under either works too.
+  name in `drafts/`, `approved/`, `revoked/` and `superseded/`. A path
+  under any of them works too. Approval, revocation and supersession keep
+  the name and the `compiled:` stamp, so references stay valid and show
+  as `REVOKED`/`SUPERSEDED` once the file moves.
 - Tags live in `library/tags.json`; each collection is
   `library/collections/<name>.json`. Both are deterministic JSON written
   atomically. A no-op (tag already there, member already in) writes
@@ -211,8 +221,9 @@ soloctl verify scripts/largest-tables.sql --timeout 20 --library ./library      
   never soloctl dependencies. They run from an argv list (no shell) with
   stdin closed and a timeout, and the artifact's absolute path is the only
   thing substituted into the argv. Without `shellcheck`, Bash artifacts are
-  inconclusive. PowerShell artifacts are always inconclusive: they have no
-  required check.
+  inconclusive. PowerShell's `pwsh-parse` is required (WP5b), so PowerShell
+  artifacts pass or fail with pwsh 7.4+ on PATH and are inconclusive
+  without it.
 - The result goes to `library/verification/<kind>/<filename>.json`
   (`soloctl.verification/1`, deterministic JSON, atomic write). Only the
   latest run is kept. It records the artifact's `compiled:` stamp and the
@@ -220,7 +231,69 @@ soloctl verify scripts/largest-tables.sql --timeout 20 --library ./library      
   the file on disk.
 - Automatic verification never implies manual verification, and `verify`
   approves nothing. The result file is not an S2-1 `ucc.verification`
-  record and writes no ledger line or event.
+  record and writes no ledger line or event; `lib approve` turns the current
+  result into one.
+
+## `soloctl lib approve | confirm | revoke | status`
+
+The S2-1 records under `canonical/artifact-compiler/` decide whether a
+script is approved; the folders follow them. Every record write needs your
+canonical actor ID in `soloctl.toml`:
+
+```toml
+operator_actor_id = "act_…"   # the actor ID you were issued: act_ + 26 Crockford base32 characters
+```
+
+soloctl never generates or guesses it. A malformed value (or the docs'
+placeholder `act_01JXXXXXXXXXXXXXXXXXXXXXXX`) is a config error at load
+time; a missing one only stops the `lib` commands that write records.
+
+```bash
+# 1. Fill in the draft's `verify-with:` line (how you check it), then verify.
+soloctl verify scripts/disk-audit.sh --library ./library
+# 2. Approve: records, then approved/scripts/disk-audit.sh (approved-unverified).
+soloctl lib approve scripts/disk-audit.sh --library ./library
+# 3. After checking it yourself: approved-verified.
+soloctl lib confirm scripts/disk-audit.sh --note "ran in a scratch VM" --library ./library
+# Replace it with a newer draft: the old one moves to superseded/scripts/.
+soloctl lib approve scripts/disk-audit-2.sh --supersedes scripts/disk-audit.sh --library ./library
+# Revoke: the file moves to revoked/scripts/; the name is never reused.
+soloctl lib revoke scripts/disk-audit-2.sh --reason "unsafe on ext4" --library ./library
+soloctl lib status scripts/disk-audit.sh --library ./library     # read-only, no actor needed
+```
+
+- **Scripts only.** `prompts/…` and `runbooks/…` are refused with a typed
+  error: the vendored `ucc.artifact` (v0.3.0) allows only scripts. They can
+  still be verified, tagged and collected as drafts.
+- **`approve` gates** (refused with nothing written): actor configured, a
+  draft in `drafts/scripts/`, a filled-in `verify-with:` header line (not
+  `(fill in before approve)`), and a `soloctl verify` result for exactly
+  this file (same sha256 and `compiled:` stamp, made with the current plan).
+- **Then the records**: a revision whose content is the verified draft,
+  byte for byte, created through `ArtifactPort`; a `ucc.verification`
+  written through the store (`passed`→`passed`, `failed`→`failed`,
+  `inconclusive`→`pending`, never `passed`); and, only for `passed`, an
+  `approved` `ucc.approval` through `ArtifactPort`. A failed/inconclusive
+  result exits `7` with the revision and verification recorded; re-verify
+  and approve again and the same revision is reused.
+- **Then the projection**: `approved/scripts/<name>` is the draft with only
+  its `review:` line rewritten (it names the revision), so the name, the
+  `compiled:` stamp and every tag/collection reference stay valid. Bash and
+  Python become executable. The draft is removed.
+- **States** (soloctl labels, mapped onto the records without new states):
+  `approved-unverified` (latest verification `passed`, scope automatic),
+  `approved-verified` (latest verification `passed`, scope manual — the
+  scope is in the record's `evidence`), `revoked` (latest approval
+  `revoked`), `superseded` (revoked, and a later revision of the same
+  artifact is approved).
+- **The records are the authority**: `confirm`, `revoke`, `status` and
+  `--supersedes` re-derive the expected file from the revision and refuse
+  a hand-edited or copied file in `approved/`, `revoked/` or `superseded/`.
+- Exit codes: `0` done, `7` (`approve`) verification recorded but not
+  passed, `1` refused (record-store refusals show their `ucc_contracts`
+  refusal code, e.g. `[revision_not_found]`).
+- `approve` does not publish (no `ucc.publication`); `revoke` and
+  supersession withdraw a live publication if one exists.
 
 ## Canonical transcript format
 
@@ -296,14 +369,16 @@ Fence label → language → artifact type → emitter:
 - `enabled_emitters` and `default_sql_dialect` in `soloctl.toml` configure
   the registry.
 - Verification plans are data (nothing runs until WP5). `complete=True`
-  needs at least one required check soloctl runs itself; external tools
-  soloctl doesn't depend on are advisory (`required=False`):
+  needs at least one required check; external tools soloctl doesn't
+  depend on are advisory (`required=False`), except PowerShell's
+  `pwsh-parse`, made required in WP5b because approval depends on the
+  verdict:
 
   | Emitter | Required | Advisory | `complete` |
   |---|---|---|---|
   | bash | `bash -n`, `shellcheck` | — | yes |
   | python | `ast` parse (in-process) | `ruff` | yes |
-  | powershell | — | `pwsh-parse`, `psscriptanalyzer` (pwsh 7.4+) | **no** |
+  | powershell | `pwsh-parse` (pwsh 7.4+; WP5b exception to the advisory rule) | `psscriptanalyzer` | yes |
   | sql | `sql-lexical` (in-process, not a parse) | `sqlfluff parse --dialect …` | yes |
   | prompt | front matter, non-blank body, placeholders (in-process) | — | yes |
   | runbook | front matter, title, labeled fences (markdown-it) | — | yes |
@@ -343,7 +418,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
   only, unreachable from any port (AST call-site tests). Not an integration surface.
 - **Domain schemas:** `artifact`, `artifact-revision`, `verification`, and `approval` are now authored with fixtures; the remaining Stage 2 set stays queued in standards §17.
 - **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
-- **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only.
+- **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only. `soloctl/approval.py` is the only module outside the port that imports `artifact_port`/`artifact_store` (AST-tested); the compile core, tags, collections, `verify` and config stay contract-free.
 
 ## Running tests
 
@@ -351,10 +426,11 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-695 tests across configuration, library initialization, transcript
+831 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
-the verification engine, and the UCC contracts/ports. Versioned fixtures live under
+the verification engine, approval/revocation through the records, and the
+UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

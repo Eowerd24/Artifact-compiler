@@ -1241,3 +1241,249 @@ operator_actor_id = "act_01JXXXXXXXXXXXXXXXXXXXXXXX"   # placeholder: use your r
    latest-only files, since `ucc.verification` records keep history.
 3. **Events** for compile/verify/tag/collection: recommended to defer to
    the ledger phase (roadmap step 23).
+
+---
+
+# Work Package 5b — approval, manual verification, revocation (roadmap step 20)
+
+Built on `docs/decision-approval-authority` at `bddd1e0` (PR #12, not yet
+merged when this started), which holds the locked decisions above. Follows
+them; none is revisited. Baseline 695 passed; now 831.
+
+## What was added
+
+- **`soloctl/approval.py`**, the edge, and **`soloctl lib`** in `cli.py`:
+  - `lib approve <draft> [--supersedes <approved>]`: gates, then records,
+    then projections. Exit `0` approved, `7` verification recorded as
+    `failed`/`pending` and not approved, `1` refused.
+  - `lib confirm <approved> [--note]`: manual verification,
+    approved-unverified → approved-verified.
+  - `lib revoke <approved> --reason`: revocation through the records.
+  - `lib status <artifact>`: read-only view of the records, checked
+    against the projection.
+- **`operator_actor_id`** in `config.py` (`SoloctlConfig`, `_KNOWN_KEYS`):
+  optional, `act_` + 26 Crockford base32 characters, `ConfigError` if
+  malformed, never generated. `MissingOperatorActorError` (a `ConfigError`)
+  when a record-writing command runs without it.
+- **Errors** (`errors.py`): `ApprovalError` and its subclasses
+  `UnsupportedApprovalKindError`, `VerifyWithPlaceholderError`,
+  `VerificationNotCurrentError`, `VerificationNotPassedError` (records were
+  written), `ApprovalStateError`, `ProjectionMismatchError`,
+  `RecordRefusedError` (carries the `ucc_contracts` refusal code) and
+  `RecordStateError`.
+- **Layout**: `LibraryPaths.ARTIFACT_STATES` and `kind_dir()`.
+  `required_directories()` creates `revoked/<kind>/` and
+  `superseded/<kind>/`, so `init` lays them out and adds them to older
+  libraries.
+- **Collisions**: compile's `_free_name` treats a name in `approved/`,
+  `revoked/` or `superseded/` `<kind>/` as taken.
+- **Refs**: `status_of` reports `revoked`/`superseded` (or `stale`), via a
+  new `locate_retired` that refuses the same name in both directories.
+  `parse_artifact_arg` accepts paths under all four state directories.
+- **PowerShell**: `pwsh-parse` is required and the plan `complete=True`;
+  `psscriptanalyzer` stays advisory.
+- **Additive helpers**: `artifact_store` gains read-only
+  `verifications_for`, `approvals_for`, `revisions_of` and `read_content`
+  (schema-validated, bound to their revision). `atomic_write_bytes/text`
+  gain an optional `mode` applied before the rename. `verification.service`
+  gains `candidate_for` (factored out of `plan_for`, which is unchanged in
+  behavior).
+- **Tests**: `tests/test_approval.py` (137). WP4 tests changed on purpose:
+  - `test_external_checks_are_advisory` and
+    `test_complete_only_with_a_required_in_process_check` no longer
+    parametrize PowerShell: it now has a required external check and no
+    in-process one, by the locked decision. They still cover SQL, prompt
+    and runbook.
+  - New `test_powershell_parse_is_the_one_required_external_check` pins
+    the exception.
+  - `test_powershell_plan_checks_and_incomplete_note` was renamed
+    `…_required_note`; it asserts `complete=True` and the new note.
+  - `test_powershell_basics` asserts `complete=True` and that `pwsh-parse`
+    is the only required check.
+  - The WP5a rebuilt-plan guard needed no change: it compares the rebuilt
+    plan to what the emitter returns, and both moved together.
+    `test_cli_verify_inconclusive_exits_6` still passes, because without
+    pwsh a required check can't run.
+
+## Decisions made where the docs were silent
+
+- **The revision's content is the verified draft, byte for byte**,
+  including its DRAFT `review:` line. The `ucc.verification` record is then
+  about the exact bytes `soloctl verify` checked: approve refuses if the
+  manifest entry's sha256 isn't the verified sha256. The approved file is
+  that content with only the review line rewritten. It names the revision
+  and the label, e.g. `APPROVED approved-unverified rev_… — …`, so the
+  projection is deterministic from the records and can be rebuilt.
+- **The revision's content path is the ref** (`scripts/<filename>`), which
+  binds each revision to its ref. The artifact's title is the ref of its
+  first approved revision. That isn't a binding, because a superseding
+  revision has its own ref. A test caught the first version, which bound
+  on the title and broke supersession. `source_kind` is `operator_input`.
+  Media types: `.sh` `text/x-shellscript`, `.py` `text/x-python`, `.ps1`
+  `text/x-powershell`, `.sql` `application/sql`.
+- **The revision is created with an initial `pending` verification.**
+  `create_script_revision` always writes one, and its default
+  `not_required` would be a false state that `publish_revision` accepts.
+  Then `record_verification` writes the mapped verdict.
+- **A failed or inconclusive result is recorded, then refused (exit 7).**
+  This follows the locked "inconclusive → pending", which says the record
+  shows the attempt. Idempotency keys are derived from
+  `(ref, sha256, supersede target)` and the revision ID, so a retry after a
+  new passing `verify` reuses the same artifact and revision instead of
+  minting new ones.
+- **"Current" result** means the same `ref`, `compiled:` stamp and sha256,
+  plus the same set of required checks and the same `complete` flag as the
+  plan rebuilt now. So a result made before `pwsh-parse` became required
+  is not current.
+- **Manual verification is a second `ucc.verification` record**,
+  `passed`, with `evidence.soloctl.scope = "manual"` (automatic results
+  carry `"automatic"`). The labels are derived, never stored as states:
+  - approved-unverified: latest approval `approved`, latest verification
+    `passed` and automatic;
+  - approved-verified: the same, but the latest verification is manual;
+  - revoked: latest approval `revoked`;
+  - superseded: revoked, and a later revision of the same `art_` has an
+    `approved` approval.
+
+  An active approval whose latest verification isn't `passed` is refused
+  as `RecordStateError` rather than labeled. Revoke still works on it.
+- **Revocation is a `revoked` `ucc.approval` through
+  `ArtifactPort.approve_revision`**, a real contract state. `lib approve`
+  never publishes, so `withdraw_publication` only runs when a live
+  publication exists. Revocation needs a one-line `--reason`.
+- **Supersession is `lib approve <new> --supersedes <old>`.** It creates a
+  new revision under the old `art_`, approves it, revokes the old approval
+  (reason `superseded by rev_…`), withdraws any live publication, and moves
+  the old file to `superseded/<kind>/`.
+- **Projections are checked on every read.** `confirm`, `revoke`, `status`
+  and `--supersedes` rebuild the expected bytes from the hash-checked
+  revision content and the review line, and refuse on any difference, a
+  content path that isn't the ref, or (for `status`) a label the records
+  don't support. A file in `approved/` is never the authority.
+- **Occupied destinations are refused before any record is written.**
+- **Permissions**: approved Bash/Python projections get execute wherever
+  read is set (per `emitter.executable()`). SQL, PowerShell and every
+  revoked/superseded projection have no execute bit. The mode is set on
+  the temp file before the atomic rename (COMPILER_PLAN S6 "chmod +x").
+- **The docs' placeholder actor ID** `act_01JXXXXXXXXXXXXXXXXXXXXXXX` is
+  well-formed (X is Crockford base32), so it is refused by value: a copied
+  example must never become `created_by`. The ID regex is repeated in
+  `config.py` so config stays contract-free, and a test checks it agrees
+  with `ucc_contracts.is_valid_id`.
+- **`lib status`** was added (read-only, no actor needed), because
+  approved-unverified vs approved-verified isn't visible from the folders.
+
+## Things that don't map cleanly (flagged, not worked around)
+
+1. `ucc.verification` has no automatic/manual distinction, and
+   `ucc.approval` has only `approved|revoked`. "approved-verified" exists
+   only through soloctl's `evidence.soloctl.scope` convention, which other
+   readers of the records won't know about.
+2. `artifact_store.create_script_revision` hard-codes `executable: true`
+   in every manifest entry, so SQL and PowerShell revisions claim to be
+   executable while their projections aren't. Fixing it is a store change.
+3. `record_verification` bypasses the port, so verification records get no
+   `ucc.event` and no idempotency (each approve attempt adds one). A port
+   verification method remains a future upstream contract addition.
+4. The port emits `ucc.event`s for create/approve/withdraw (existing port
+   behavior), but there is no legacy `lib.approve` ledger line (COMPILER_PLAN
+   S6): events are still open.
+5. `manual_verification_required` in `soloctl.toml` is untouched. It may
+   belong to the manifest's consumption rule (WP5c).
+
+## What was verified, not just asserted
+
+- Focused tests for every gate and refusal, and for each one that nothing
+  was written (whole-library byte snapshots):
+  - missing actor; prompts/runbooks, with and without an actor;
+  - placeholder or missing `verify-with:`, including one only in the body;
+  - no result; another sha256; another stamp; another plan;
+  - unknown, already approved, revoked name, uninitialized library;
+  - occupied revoked/superseded destinations.
+
+  Also: verdict → state (`pending`/`failed`, never `passed`), revision
+  reuse on retry, record contents and actor, port events, projection diff
+  (exactly the review line), stamp, mode, tag/collection status across
+  approve/revoke/supersede, confirm (records, idempotency, interrupted
+  confirm), revoke (records, publication withdrawn and eligibility then
+  refused, interrupted revoke replays), supersession, projection integrity
+  (edited, copied, relabeled, unknown revision), a misfiled record,
+  content-hash binding, the CLI exit codes, the import boundary (AST),
+  port-only mutations except `record_verification` (AST), and contract-free
+  core modules (subprocess import check).
+- **Mutation-checked: 43/43 caught**, plus a no-op control that passes.
+  Each one was applied to a scratch copy and the full suite run; the
+  failing test named was the one meant to catch it. The mutations:
+  - the verify-with gate;
+  - inconclusive recorded as passed; approving despite a non-passed state;
+    the verdict ignored;
+  - sha256, stamp and plan checks;
+  - the kind refusal; the actor refusal;
+  - the projection byte compare; the ref binding; another line rewritten;
+  - the draft kept; the destination pre-check;
+  - the executable flag; revoked keeping +x;
+  - publication withdrawal; revoke recording `approved`;
+  - the manual scope; double confirm; any passed counting as manual;
+  - supersession detection; supersede leaving the old approved; supersede
+    minting a new artifact;
+  - the evidence sha256 form; the content-hash binding;
+  - the status mismatch check; the odd-verification refusal; re-approving
+    a retired name;
+  - non-deterministic revision and revoke keys;
+  - compile ignoring revoked/ or superseded/;
+  - `status_of`, the `locate_retired` ambiguity, retired paths in
+    `parse_artifact_arg`, init's kind dirs;
+  - the actor regex; the placeholder;
+  - pwsh-parse advisory again, or its plan incomplete;
+  - atomic `mode` ignored; the store's record binding.
+
+  The first harness run reported 43/43 falsely: the scratch copy lacked
+  `third_party/`, so collection failed for every mutation. The deliberate
+  no-op mutation exposed it. The harness was fixed and given a control,
+  and every result above comes from the fixed run.
+- **End to end with the real CLI** in a scratch library: init → compile
+  polyglot → refusals (no actor, prompt, placeholder, no result) → Python
+  approved (executable, projection names the revision) → Bash inconclusive
+  (exit 7, `pending`) → verified with a fake shellcheck → approved, reusing
+  the revision → confirm (twice: second is a no-op) → revoke → tags.
+- The full suite was run in an independent fresh clone of the pushed
+  branch.
+- **Not verified**: real `shellcheck` and `pwsh` (still not installed).
+  PowerShell's required `pwsh-parse` is exercised only with a fake `pwsh`,
+  so whether real pwsh 7.4+ accepts `-CommandWithArgs` as written is still
+  open (WP4/WP5a).
+
+## Known limitations
+
+- **Crash windows** (single-operator, no transaction across files):
+  - Records written but no projection: re-running `approve` or `revoke`
+    replays the port mutations via their keys and finishes. `confirm`
+    reprojects without a second record.
+  - Projection written but the draft not yet removed: `locate` then refuses
+    the ref as ambiguous. Check that the approved file matches (`lib status`
+    after removing the draft), then delete the draft by hand.
+  - A supersession interrupted after the new approval: the old file stays
+    in `approved/` while the records say superseded. `lib status` reports
+    the mismatch, and no command moves it yet.
+- There is no `lib rebuild`/`reproject` that regenerates the folders from
+  the records.
+- If the draft's bytes change between a refused attempt and a later one,
+  the earlier revision (and, without `--supersedes`, its `art_`) stays as an
+  orphan `pending`/`failed` record.
+- Scripts only; prompts and runbooks wait for the contract.
+- No `--all`/batch approval.
+
+## Next steps
+
+1. WP5c manifest/index, once the manifest shape (`STORAGE_PLANE.md` §6) is
+   decided. Decide there whether `lib approve` publishes
+   (`publish_revision`), and what `manual_verification_required` gates.
+2. A `lib reproject` that rebuilds approved/, revoked/ and superseded/ from
+   the records. It also covers the interrupted-supersession window.
+3. Upstream questions: a port method for verification records; a
+   manual-verification state or field; per-entry `executable` in
+   `create_script_revision`.
+4. Confirm `pwsh -CommandWithArgs` and shellcheck's behavior on a machine
+   that has them.
+5. Events: compile/verify/tag/collection and `lib.*` ledger lines, at the
+   ledger phase (roadmap step 23).

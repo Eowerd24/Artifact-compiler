@@ -57,16 +57,24 @@ def test_artifact_path_is_one_whole_argv_element(name):
         assert not any(ARTIFACT_PATH in a for a in ch.argv[:-1])
 
 
-@pytest.mark.parametrize("name", WP4)
+# WP5b: PowerShell left these two rules on purpose. The operator locked
+# `pwsh-parse` as required (2026-11-29) because approval now depends on the
+# verdict, so the WP4 "external tools are advisory" rule keeps covering the
+# other three WP4 emitters, and PowerShell's exception is pinned by
+# test_powershell_parse_is_the_one_required_external_check below.
+WP4_ADVISORY = ("sql", "prompt", "runbook")
+
+
+@pytest.mark.parametrize("name", WP4_ADVISORY)
 def test_external_checks_are_advisory(name):
-    """None of pwsh, sqlfluff (or any other external tool) is a soloctl
-    dependency, so no WP4 plan may require one."""
+    """None of sqlfluff (or any other external tool) is a soloctl
+    dependency, so these plans may not require one."""
     emitter, c = SAMPLES[name]
     external = [ch for ch in emitter.verification_plan(c).checks if ch.kind == "external"]
     assert all(ch.required is False for ch in external)
 
 
-@pytest.mark.parametrize("name", WP4)
+@pytest.mark.parametrize("name", WP4_ADVISORY)
 def test_complete_only_with_a_required_in_process_check(name):
     emitter, c = SAMPLES[name]
     plan = emitter.verification_plan(c)
@@ -74,6 +82,16 @@ def test_complete_only_with_a_required_in_process_check(name):
     has_required_in_process = any(
         ch.required and ch.kind == "in-process" for ch in plan.checks)
     assert plan.complete is has_required_in_process
+
+
+def test_powershell_parse_is_the_one_required_external_check():
+    """WP5b: `pwsh-parse` is required and the plan complete, with no
+    in-process check; `psscriptanalyzer` stays advisory."""
+    plan = PowerShellEmitter().verification_plan(cand("pwsh", "Get-Date"))
+    assert plan.complete is True
+    assert {ch.name: ch.required for ch in plan.checks} == {
+        "pwsh-parse": True, "psscriptanalyzer": False}
+    assert all(ch.kind == "external" for ch in plan.checks)
 
 
 @pytest.mark.parametrize("name", WP4)
@@ -88,7 +106,7 @@ def test_plans_carry_risk_notes(name):
 # --------------------------------------------------------------------------
 # PowerShell
 # --------------------------------------------------------------------------
-def test_powershell_plan_checks_and_incomplete_note():
+def test_powershell_plan_checks_and_required_note():
     plan = PowerShellEmitter().verification_plan(cand("pwsh", "Get-Date"))
     parse, pssa = plan.checks
     assert (parse.name, parse.kind, parse.tool) == ("pwsh-parse", "external", "pwsh")
@@ -98,7 +116,11 @@ def test_powershell_plan_checks_and_incomplete_note():
     assert (pssa.name, pssa.tool) == ("psscriptanalyzer", "pwsh")
     assert pssa.argv[-2:] == (PSSA_SCRIPT, ARTIFACT_PATH)
     assert "Invoke-ScriptAnalyzer -Path $args[0]" in PSSA_SCRIPT
-    assert plan.complete is False and "cannot-auto-verify" in plan.notes[0]
+    # WP5b: was `complete is False` with a "cannot-auto-verify" note; the
+    # plan is now complete and the note says pwsh is required.
+    assert plan.complete is True and parse.required and not pssa.required
+    assert "pwsh-parse is required" in plan.notes[0]
+    assert "inconclusive, never passed" in plan.notes[0]
 
 
 def test_powershell_scripts_are_constants_not_artifact_content():

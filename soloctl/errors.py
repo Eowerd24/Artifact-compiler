@@ -145,6 +145,78 @@ class VerificationError(SoloctlError):
     written. Nothing is recorded; the message says what to fix."""
 
 
+class MissingOperatorActorError(ConfigError):
+    """A record-writing command (`soloctl lib approve|confirm|revoke`) needs
+    `operator_actor_id` in soloctl.toml and it isn't set. Raised before any
+    record is touched; soloctl never generates or guesses an actor ID."""
+
+
+class ApprovalError(SoloctlError):
+    """Base class for `soloctl lib approve|confirm|revoke` refusals (WP5b).
+    Unless a subclass says otherwise, nothing was written."""
+
+
+class UnsupportedApprovalKindError(ApprovalError):
+    """Only `scripts/…` can be approved: the vendored ucc-contracts v0.3.0
+    `ucc.artifact` allows only `artifact_type: "script"` (operator-locked
+    2026-11-29). Prompts and runbooks stay drafts; there is no folder-based
+    fallback."""
+
+
+class VerifyWithPlaceholderError(ApprovalError):
+    """The draft's `verify-with:` header line is missing or still the
+    `(fill in before approve)` placeholder (COMPILER_PLAN §2)."""
+
+
+class VerificationNotCurrentError(ApprovalError):
+    """No `soloctl verify` result describes the draft as it is now: none was
+    recorded, the file changed since (sha256 or `compiled:` stamp differ),
+    or the result predates the current verification plan."""
+
+
+class VerificationNotPassedError(ApprovalError):
+    """The current verify result is `failed` or `inconclusive`. Unlike the
+    other refusals, records *were* written: the revision and a `ucc.verification`
+    record (`failed`, or `pending` for inconclusive). No approval was."""
+
+    def __init__(self, message: str, *, verdict: str, verification_state: str,
+                 revision_id: str, verification_id: str) -> None:
+        self.verdict = verdict
+        self.verification_state = verification_state
+        self.revision_id = revision_id
+        self.verification_id = verification_id
+        super().__init__(message)
+
+
+class ApprovalStateError(ApprovalError):
+    """The artifact isn't in a state the command acts on: approving an
+    already-approved, revoked or superseded artifact, or confirming/revoking
+    one that isn't approved."""
+
+
+class ProjectionMismatchError(ApprovalError):
+    """A file in approved/, revoked/ or superseded/ doesn't match the S2-1
+    records it names (its revision's content with the review line the records
+    imply). The records are the authority; the file was edited or copied."""
+
+
+class RecordRefusedError(ApprovalError):
+    """The ArtifactPort or record store refused. Carries the typed
+    `ucc_contracts` refusal code (`refusal_code`, its string value)."""
+
+    def __init__(self, message: str, *, refusal_code: str,
+                 retryable: bool = False) -> None:
+        self.refusal_code = refusal_code
+        self.retryable = retryable
+        super().__init__(message)
+
+
+class RecordStateError(ApprovalError):
+    """The records hold a combination soloctl can't map onto its approval
+    labels (e.g. an active approval whose latest verification isn't
+    `passed`). Refused rather than guessed."""
+
+
 class SecretDetected(SoloctlError):
     """Raised the instant a secret pattern matches. Aborts the whole
     operation before anything is written — refusal, not redaction."""
