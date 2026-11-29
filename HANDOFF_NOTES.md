@@ -1076,3 +1076,81 @@ operator chose it over approach B, storing the plan at compile time.
    shellcheck, ruff, sqlfluff and pwsh 7.4+.
 3. Revocation/manifest/index and the event decision, as WP4's next steps
    2-5 describe.
+
+---
+
+# Locked decision: S2-1 records are the approval authority (operator, 2026-11-29)
+
+This closes decision 1 from WP4 (items 4-5) and the first item of WP5a's
+"Open decisions flagged". The operator chose records over folders.
+
+**Decision.** Whether an artifact is approved, verified or published is
+whatever the S2-1 canonical records say (`canonical/artifact-compiler/`:
+`ucc.artifact`, `ucc.artifact_revision`, `ucc.verification`,
+`ucc.approval`, `ucc.publication`). The `drafts/` and `approved/`
+folders do not decide state.
+
+- `soloctl lib approve` (WP5b) is an edge command. It goes through the
+  existing `ArtifactPort`/`artifact_store` path and then writes the copy
+  into `approved/<kind>/<filename>`. `approved/` is a projection that can
+  be rebuilt from the records.
+- `drafts/` is unchanged. Compile still writes there, and drafts are still
+  not records, so they have no `art_`/`rev_` ID (AGENTS.md §1.2).
+- The compile core, `library/tags.py`, `library/collections.py` and
+  `soloctl/verification/` stay contract-free. Only the edge imports
+  `artifact_port`/`artifact_store`.
+- This overrides COMPILER_PLAN D2 ("directory is truth") for approval
+  state. The operator is source-of-truth #1, and S2-1 is already merged.
+- Approval must keep `<kind>/<filename>` when it writes the projection, so
+  tag and collection references stay valid (WP4 items 4-5).
+
+## What this settles
+
+- The manifest and approval gates read records, not folders. A WP5a file
+  result in `library/verification/` is evidence about a draft's bytes, not
+  an authority. Approval needs a `ucc.verification` record for the
+  revision.
+- `inconclusive` from `soloctl verify` must never become a `passed`
+  record. It maps to `pending`, or to no record at all; WP5b picks one.
+- Revocation and withdrawal act on records (`withdraw_publication`), and
+  the folders follow.
+
+## Consequences found while recording this (facts, checked on `main` at `4adca6c`)
+
+1. **Prompts and runbooks cannot become records yet.** The vendored
+   `ucc-contracts` v0.3.0 `ucc.artifact` schema fixes `artifact_type` to
+   `"script"`, and `artifact_store.create_script_revision` writes only
+   scripts (default `content_path` `bin/script.sh`). With records as the
+   authority, PowerShell/SQL/Bash/Python scripts can be approved, but
+   prompts and runbooks can't until the contract allows them. This is a
+   new open decision (below). Never write a prompt as a `script` record to
+   get around it.
+2. **There is no port method for verification records.**
+   `artifact_store.record_verification` exists, but `ArtifactPort`'s seven
+   methods (`get_revision`, `resolve_publication`,
+   `verify_execution_eligibility`, `create_script_revision`,
+   `approve_revision`, `publish_revision`, `withdraw_publication`) have no
+   verification method. WP5b has to bridge `verify` results into
+   `ucc.verification` records through the store at the edge, or the port
+   needs a new method, which is an upstream contract question.
+3. **Every mutation needs a canonical actor ID** (`created_by`, `act_…`).
+   The single operator needs a real actor ID from configuration or an
+   existing record; it must never be invented (AGENTS.md §1.2).
+4. **Approval now depends on the vendored contracts.** This line stays on
+   v0.3.0. The separate `ucc-stage3-base` line has adopted later contracts
+   (PRs #8–#11); that line is not this one's concern, and nothing here
+   touches it.
+
+## Still open after this decision
+
+1. **Prompt and runbook approval** (new, from consequence 1). Options:
+   wait for an upstream `ucc.artifact` that allows them; or approve only
+   scripts as records for now and leave prompts and runbooks as unapproved
+   drafts. A folder-based fallback for them would bring back the
+   two-authority problem this decision removed.
+2. **The manifest shape** (`STORAGE_PLANE.md` §6 and `LEDGER_SCHEMA.md` are
+   missing). The manifest is now built from records.
+3. **The `revoked/` and `superseded/` layout**, now projections:
+   `revoked/<kind>/` is still the recommendation.
+4. WP5a's remaining flags: verdict policy, PowerShell `pwsh-parse`,
+   per-run history, and the verify/compile events.
