@@ -1,7 +1,8 @@
 # `soloctl.manifest/1` — the library manifest
 
-Status: **defined, not implemented** (operator decision, 2026-11-29). WP5c
-implements it. This is a soloctl-local format, not a `ucc-contracts`
+Status: **implemented in WP5c** (defined by operator decision,
+2026-11-29). HANDOFF_NOTES.md "Work Package 5c" lists the few choices this
+spec left open. This is a soloctl-local format, not a `ucc-contracts`
 schema: COMPILER_PLAN points at `STORAGE_PLANE.md` §6 for the manifest
 shape, and that document isn't available, so the operator chose to define
 the format here instead.

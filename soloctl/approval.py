@@ -27,11 +27,19 @@ collections and `soloctl verify` stay contract-free.
 
     soloctl lib confirm <approved>   manual verification
       artifact_store.record_verification(passed, evidence scope "manual"),
-      then the projection's review line says approved-verified
+      then publish_revision(execution) for a runnable language (WP5c), then
+      the projection's review line says approved-verified
 
     soloctl lib revoke <approved> --reason TEXT
       approve_revision(revoked) + withdraw_publication if published; the file
       moves to revoked/<kind>/<name>
+
+  WP5c (docs/soloctl-manifest-v1.md): with manual_verification_required =
+  false, `lib approve` publishes a runnable language instead of `confirm`.
+  Runnable languages are bash, python and powershell; SQL is never
+  published. After every successful approve/confirm/revoke the library
+  manifest is rebuilt (`soloctl/catalog.py`); `approved_revisions` below is
+  the read-only record view it is built from.
 
 How soloctl's labels map onto the records (no state is invented):
 
@@ -58,7 +66,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
 
 from ucc_contracts.ports import PortResult, RefusalCode
 from ucc_contracts.schema import SchemaValidationError
@@ -75,18 +83,32 @@ from .errors import (
     VerifyWithPlaceholderError,
 )
 from .library.atomic import atomic_write_bytes
-from .library.paths import APPROVED, REVOKED, SUPERSEDED, LibraryPaths
+from .library.headers import parse_header
+from .library.manifest import (
+    RUNNABLE_LANGUAGES, PublicationInfo, RecordedArtifact, RecordInfo, language_of,
+)
+from .library.paths import (
+    APPROVED, ARTIFACT_KINDS, REVOKED, SUPERSEDED, LibraryPaths,
+)
 from .library.refs import (
-    load_json_doc, locate, locate_retired, parse_artifact_arg, read_compiled_stamp,
+    REF_RX, load_json_doc, locate, locate_retired, parse_artifact_arg,
+    read_compiled_stamp,
 )
 from .verification.service import RECORD_SCHEMA, candidate_for, plan_for, record_path
+
+if TYPE_CHECKING:
+    from .catalog import ManifestRebuild
 
 __all__ = [
     "APPROVABLE_KIND", "MEDIA_TYPES", "EXIT_NOT_PASSED", "Label",
     "ApprovalOutcome", "ConfirmOutcome", "RevokeOutcome", "StatusOutcome",
     "approve_artifact", "confirm_artifact", "revoke_artifact", "artifact_status",
-    "review_value", "render_projection",
+    "review_value", "render_projection", "approved_revisions", "publishes_to_execution",
+    "EXECUTION_CHANNEL",
 ]
+
+# The one ucc.publication channel the vendored contract allows.
+EXECUTION_CHANNEL = "execution"
 
 # The only kind the vendored ucc.artifact (v0.3.0, artifact_type "script")
 # can hold. Prompts and runbooks stay drafts (operator-locked 2026-11-29).
@@ -144,6 +166,11 @@ class ApprovalOutcome:
     relative_projection: Path
     executable: bool
     superseded: SupersedeOutcome | None
+    # WP5c: the execution publication `approve` made (only with
+    # manual_verification_required = false and a runnable language), and the
+    # manifest rebuild that followed the change.
+    publication_id: str | None = None
+    manifest: ManifestRebuild | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +182,8 @@ class ConfirmOutcome:
     projection: Path
     recorded: bool
     reprojected: bool
+    publication_id: str | None = None       # live execution publication (WP5c)
+    manifest: ManifestRebuild | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +194,7 @@ class RevokeOutcome:
     withdrawn_publication_id: str | None
     projection: Path
     relative_projection: Path
+    manifest: ManifestRebuild | None = None
 
 
 @dataclass(frozen=True)
@@ -613,6 +643,12 @@ def approve_artifact(config: SoloctlConfig, artifact: str, *,
     }
     if target is None:
         request["title"] = ref
+        # WP5c: the manifest's `description` comes from the ucc.artifact
+        # record, so the draft's header description goes there when the
+        # artifact is created. Absent or the placeholder: no description.
+        description = parse_header(text).description
+        if description is not None:
+            request["description"] = _reason(description)
     else:
         request["artifact_id"] = target
     created = _port_value(port.create_script_revision(request), "creating the revision")
@@ -653,6 +689,12 @@ def approve_artifact(config: SoloctlConfig, artifact: str, *,
         "reason": f"approved with `soloctl lib approve {ref}`",
     }), "approving the revision")
 
+    # 3b. WP5c: without manual verification, approval is what makes a
+    #     runnable script eligible, so it publishes here instead of confirm.
+    publication_id = None
+    if not config.manual_verification_required and publishes_to_execution(ref):
+        publication_id = _publish(port, actor, revision["id"])
+
     superseded: SupersedeOutcome | None = None
     retire: tuple[_Binding, bytes, int] | None = None
     if old is not None:
@@ -689,13 +731,15 @@ def approve_artifact(config: SoloctlConfig, artifact: str, *,
         verification_id=verification["id"], approval_id=approval["id"],
         label="approved-unverified", projection=dest,
         relative_projection=dest.relative_to(paths.root.resolve()),
-        executable=executable, superseded=superseded)
+        executable=executable, superseded=superseded,
+        publication_id=publication_id, manifest=_rebuild_manifest(config))
 
 
 def _withdraw(port: SoloctlArtifactPort, actor: str, revision_id: str,
               reason: str) -> str | None:
-    """Withdraw the revision's execution publication, if it has a live one.
-    `lib approve` never publishes, so usually there is none."""
+    """Withdraw the revision's execution publication, if it has a live one
+    (WP5c: `lib confirm`, or `lib approve` without manual verification,
+    publishes runnable languages)."""
     publication = _store("reading publications",
                          lambda: port.records.publication_for(revision_id, "execution"))
     if publication is None or publication["publication_state"] != "published":
@@ -707,6 +751,33 @@ def _withdraw(port: SoloctlArtifactPort, actor: str, revision_id: str,
         "reason": reason,
     }), "withdrawing the publication")
     return str(withdrawn["id"])
+
+
+def publishes_to_execution(ref: str) -> bool:
+    """Whether approving/confirming `ref` publishes it: only the manifest's
+    runnable languages (bash, python, powershell). SQL never is."""
+    return language_of(ref) in RUNNABLE_LANGUAGES
+
+
+def _publish(port: SoloctlArtifactPort, actor: str, revision_id: str) -> str:
+    """Publish the revision to `execution` through the port. One key per
+    revision, so `approve` and `confirm` (and any re-run) share one record;
+    the store also returns an existing live publication as is."""
+    published = _port_value(port.publish_revision({
+        "revision_id": revision_id,
+        "created_by": actor,
+        "channel": EXECUTION_CHANNEL,
+        "idempotency_key": f"soloctl:lib-publish:{revision_id}",
+    }), "publishing the revision to execution")
+    return str(published["id"])
+
+
+def _rebuild_manifest(config: SoloctlConfig) -> ManifestRebuild:
+    """Rebuild library/manifest.json after a successful change (COMPILER_PLAN
+    S6). Imported here, not at the top: catalog imports this module for
+    `approved_revisions`."""
+    from .catalog import rebuild_after_change
+    return rebuild_after_change(config)
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +822,11 @@ def confirm_artifact(config: SoloctlConfig, artifact: str, *,
             f"nothing to confirm (the file in approved/ is stale; `soloctl lib "
             f"revoke` finishes an interrupted revocation)")
 
+    # WP5c: manual verification is what makes a runnable script eligible
+    # (docs/soloctl-manifest-v1.md). Records first, then the projection; a
+    # re-run replays the publication through its key.
+    publication_id = _publish(port, actor, rev) if publishes_to_execution(ref) else None
+
     reprojected = binding.claimed != "approved-verified"
     if reprojected:
         atomic_write_bytes(
@@ -759,7 +835,8 @@ def confirm_artifact(config: SoloctlConfig, artifact: str, *,
             mode=binding.path.stat().st_mode & 0o777)
     return ConfirmOutcome(ref=ref, revision_id=rev, verification_id=verification_id,
                           label="approved-verified", projection=binding.path,
-                          recorded=recorded, reprojected=reprojected)
+                          recorded=recorded, reprojected=reprojected,
+                          publication_id=publication_id, manifest=_rebuild_manifest(config))
 
 
 # ---------------------------------------------------------------------------
@@ -798,7 +875,8 @@ def revoke_artifact(config: SoloctlConfig, artifact: str, *, reason: str) -> Rev
           mode=_mode(binding.path.stat().st_mode, executable=False))
     return RevokeOutcome(ref=ref, revision_id=rev, revocation_id=revocation["id"],
                          withdrawn_publication_id=withdrawn, projection=dest,
-                         relative_projection=dest.relative_to(paths.root.resolve()))
+                         relative_projection=dest.relative_to(paths.root.resolve()),
+                         manifest=_rebuild_manifest(config))
 
 
 # ---------------------------------------------------------------------------
@@ -836,3 +914,94 @@ def artifact_status(config: SoloctlConfig, artifact: str) -> StatusOutcome:
         verification_scope=_scope(view.verification),
         superseded_by=view.successor, path=path)
 
+
+
+# ---------------------------------------------------------------------------
+# The record view the manifest and index are built from (WP5c)
+# ---------------------------------------------------------------------------
+def approved_revisions(config: SoloctlConfig) -> tuple[RecordedArtifact, ...]:
+    """Every currently approved revision (approved-unverified or
+    approved-verified), read from the S2-1 records only, as plain data for
+    the contract-free manifest assembly. Read-only; needs no actor ID.
+
+    Refuses (writing nothing) when a record fails validation, when an
+    approved revision isn't a single `scripts/<filename>` content file, when
+    two approved revisions claim the same ref, or when a file in
+    `approved/<kind>/` isn't the projection of any approved revision (the
+    records can't explain it). A listed revision whose projection is absent
+    or differs only gets `disk_sha256` set to what is there (or None); the
+    manifest marks that `projection-mismatch`.
+    """
+    paths = LibraryPaths(config.library_root)
+    _require_library(paths)
+    port = SoloctlArtifactPort(paths.root)
+    store = port.records
+    listed: dict[str, RecordedArtifact] = {}
+    rev_files = sorted(store.revisions.glob("rev_*/revision.json")) if (
+        store.revisions.is_dir()) else []
+    for rev_file in rev_files:
+        rev_id = rev_file.parent.name
+        # _store turns a record failing schema validation into a typed refusal.
+        value = _port_value(_store(f"reading revision {rev_id}",
+                                   lambda: port.get_revision({"revision_id": rev_id})),
+                            f"reading revision {rev_id}")
+        revision, manifest = value["revision"], value["manifest"]
+        view = _records_view(store, revision)
+        if view.label not in _APPROVED_LABELS:
+            continue
+        assert view.approval is not None and view.verification is not None
+        entries = [entry["path"] for entry in manifest["entries"]]
+        ref = entries[0] if len(entries) == 1 else ""
+        if (not REF_RX.match(ref) or ref.split("/")[0] != APPROVABLE_KIND
+                or language_of(ref) is None):
+            raise RecordStateError(
+                f"revision {rev_id} is approved but its content is {entries}, not "
+                f"one {APPROVABLE_KIND}/<filename> script; soloctl can't place it "
+                f"in the manifest. Inspect canonical/artifact-compiler/ by hand.")
+        if ref in listed:
+            raise RecordStateError(
+                f"revisions {listed[ref].revision_id} and {rev_id} are both "
+                f"approved for {ref}; a name is never approved twice. Revoke one "
+                f"by hand before building the manifest.")
+        artifact = _store("reading the artifact",
+                          lambda: store.get_artifact(revision["artifact_id"]))
+        content = _store("reading revision content", lambda: store.read_content(rev_id, ref))
+        expected = render_projection(content, review_value(view.label, rev_id),
+                                     where=f"revision {rev_id}")
+        publication = _store("reading publications",
+                             lambda: store.publication_for(rev_id, EXECUTION_CHANNEL))
+        live = publication if (publication is not None
+                               and publication["publication_state"] == "published") else None
+        dest = paths.kind_dir(APPROVED, APPROVABLE_KIND) / ref.split("/")[1]
+        disk = _sha256(dest.read_bytes()) if dest.is_file() else None
+        entry = manifest["entries"][0]
+        listed[ref] = RecordedArtifact(
+            ref=ref,
+            path=dest.relative_to(paths.root.resolve()).as_posix(),
+            artifact_id=artifact["id"], revision_id=rev_id,
+            title=artifact["title"], description=artifact.get("description"),
+            label=view.label,
+            approval=RecordInfo(view.approval["id"], view.approval["created_at"]),
+            verification=RecordInfo(view.verification["id"],
+                                    view.verification["created_at"]),
+            verification_state=view.verification["verification_state"],
+            verification_scope=_scope(view.verification),
+            publication=(None if live is None else PublicationInfo(
+                live["id"], live["channel"], live["created_at"])),
+            content_hash=revision["content_hash"], entry_sha256=entry["sha256"],
+            file_sha256=_sha256(expected), disk_sha256=disk,
+            content=content.decode("utf-8"))
+    for kind in ARTIFACT_KINDS:
+        folder = paths.kind_dir(APPROVED, kind)
+        if not folder.is_dir():
+            continue
+        for item in sorted(folder.iterdir()):
+            if item.name.startswith("."):
+                continue        # an atomic-write temp file, never a projection
+            if f"{kind}/{item.name}" not in listed:
+                raise ProjectionMismatchError(
+                    f"{item} is in approved/ but no approved revision in the "
+                    f"records has that ref; the records can't explain it (an "
+                    f"interrupted command, or a file put there by hand). Check "
+                    f"it with `soloctl lib status`. Nothing was written.")
+    return tuple(listed[ref] for ref in sorted(listed))
