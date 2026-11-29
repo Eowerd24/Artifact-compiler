@@ -1159,11 +1159,34 @@ drafts until an upstream `ucc.artifact` allows those types.
 - **Revisit when** a re-vendored `ucc-contracts` adds prompt/runbook
   artifact types; that re-vendor is itself a separate, deliberate decision.
 
+## Locked: `revoked/<kind>/` and `superseded/<kind>/` (operator, 2026-11-29)
+
+The flat `revoked/` and `superseded/` folders become per-kind, mirroring
+`drafts/` and `approved/`:
+
+```text
+artifacts/revoked/{scripts,prompts,runbooks}/
+artifacts/superseded/{scripts,prompts,runbooks}/
+```
+
+- This fixes the cross-kind collision: `prompts/foo.md` and
+  `runbooks/foo.md` can both be revoked without clashing.
+- Like `approved/`, both are projections of the records, written at the
+  edge; the move keeps `<kind>/<filename>`.
+- Not implemented yet. WP5b does it:
+  - `LibraryPaths.required_directories()` creates the kind
+    subdirectories, so `init` lays them out (existing libraries gain them
+    on the next `init`, which is idempotent);
+  - compile's collision check also treats a name in `revoked/<kind>/` or
+    `superseded/<kind>/` as taken, so a revoked name isn't reused;
+  - `library/refs.status_of` reports `revoked`/`superseded` instead of
+    `missing`.
+- This deviates from the roadmap's layout (flat `revoked/` and
+  `superseded/`); the operator is source-of-truth #1.
+
 ## Still open after this decision
 
 1. **The manifest shape** (`STORAGE_PLANE.md` §6 and `LEDGER_SCHEMA.md` are
    missing). The manifest is now built from records.
-2. **The `revoked/` and `superseded/` layout**, now projections:
-   `revoked/<kind>/` is still the recommendation.
-3. WP5a's remaining flags: verdict policy, PowerShell `pwsh-parse`,
+2. WP5a's remaining flags: verdict policy, PowerShell `pwsh-parse`,
    per-run history, and the verify/compile events.
