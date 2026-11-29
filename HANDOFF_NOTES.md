@@ -1487,3 +1487,43 @@ them; none is revisited. Baseline 695 passed; now 831.
    that has them.
 5. Events: compile/verify/tag/collection and `lib.*` ledger lines, at the
    ledger phase (roadmap step 23).
+
+---
+
+# Locked decision: a soloctl-local manifest format (operator, 2026-11-29)
+
+This closes the manifest-shape decision that blocked WP5c.
+`STORAGE_PLANE.md` §6 isn't available, so the operator chose a
+soloctl-local format built from the records: **`soloctl.manifest/1`**,
+specified in `docs/soloctl-manifest-v1.md`. WP5c implements it.
+
+- It lists every currently approved script: approved-unverified and
+  approved-verified. Revoked and superseded artifacts, drafts, prompts and
+  runbooks are not listed.
+- **Runnable languages are Bash, Python and PowerShell** (operator,
+  2026-11-29). SQL is listed but never runnable, because it needs a
+  database client, not an interpreter. Each runnable entry carries a fixed
+  `launcher` argv with the `{artifact}` token, so consumers don't depend on
+  execute bits or shebangs.
+- `runnable` also requires approved-verified (unless
+  `manual_verification_required = false`), a live `execution`
+  publication, and an on-disk file matching the `file_sha256` recomputed
+  from the records. Every failing condition is reported in
+  `not_runnable_reasons`.
+- Three hashes are kept apart: the revision's `content_hash` (of its
+  content manifest), `entry_sha256` (the verified draft bytes) and
+  `file_sha256` (the projection, whose `review:` line differs).
+- No generation timestamp, so two builds of the same state are
+  byte-identical. `manifest check` detects drift.
+- The build only reads records. WP5c adds publication to the lifecycle:
+  `lib confirm` publishes to `execution` for runnable languages, or
+  `lib approve` does when `manual_verification_required = false`. This
+  keeps `runnable` in agreement with the port's
+  `verify_execution_eligibility`. It also settles WP5b's open question of
+  whether approval publishes.
+- This answers WP5b's open question about `manual_verification_required`:
+  it gates `runnable` (and when publication happens), not approval.
+
+Still open after this: verification history (recommended: latest-only
+files) and ledger events (recommended: defer to roadmap step 23). The
+search index (`index.json`) gets its own format in WP5c.
