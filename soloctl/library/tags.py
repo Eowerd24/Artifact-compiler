@@ -29,7 +29,7 @@ from .refs import (
 
 __all__ = [
     "TAGS_SCHEMA", "TagChange", "TaggedArtifact", "add_tags", "remove_tags",
-    "artifact_tags", "artifacts_with_tag", "all_tags",
+    "artifact_tags", "artifacts_with_tag", "all_tags", "tag_registry",
 ]
 
 TAGS_SCHEMA = "soloctl.tags/1"
@@ -165,6 +165,14 @@ def artifacts_with_tag(config: SoloctlConfig, tag: str) -> tuple[TaggedArtifact,
     return tuple(
         TaggedArtifact(ref, e.tags, status_of(paths, ArtifactRef(ref, e.compiled)))
         for ref, e in sorted(_load(paths).items()) if tag in e.tags)
+
+
+def tag_registry(config: SoloctlConfig) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """ref -> (stored `compiled:` stamp, tags), as tags.json holds them.
+    Read-only; the manifest and index (WP5c) use it to leave stale entries
+    out. A missing tags.json is an empty registry."""
+    return {ref: (e.compiled, e.tags)
+            for ref, e in sorted(_load(LibraryPaths(config.library_root)).items())}
 
 
 def all_tags(config: SoloctlConfig) -> dict[str, tuple[str, ...]]:

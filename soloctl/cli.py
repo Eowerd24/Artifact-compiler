@@ -38,6 +38,7 @@ from .verification.service import VerifyOutcome, verify_artifact
 
 if TYPE_CHECKING:
     from .approval import ApprovalOutcome, ConfirmOutcome, RevokeOutcome, StatusOutcome
+    from .catalog import BuildResult, CheckResult, ManifestRebuild
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Local-first artifact compiler CLI.")
@@ -50,7 +51,12 @@ lib_app = typer.Typer(
          "S2-1 records (approved/, revoked/ and superseded/ are projections).")
 app.add_typer(tag_app, name="tag")
 app.add_typer(collection_app, name="collection")
+manifest_app = typer.Typer(
+    no_args_is_help=True,
+    help="Build or check library/manifest.json (soloctl.manifest/1), derived "
+         "from the S2-1 records.")
 app.add_typer(lib_app, name="lib")
+app.add_typer(manifest_app, name="manifest")
 
 SCRUB_PATTERNS_FILENAME = "scrub-patterns.toml"
 T = TypeVar("T")
@@ -58,6 +64,11 @@ T = TypeVar("T")
 # `soloctl verify` exit codes beyond 0 (passed) and 1 (refused: nothing ran
 # or was recorded). Distinct from import's 2-4 so scripts can tell them apart.
 VERIFY_EXIT = {"passed": 0, "failed": 5, "inconclusive": 6}
+# WP5c. `lib approve|confirm|revoke`: the change was made but the manifest
+# couldn't be rebuilt (the stale file was removed). `manifest check` and
+# `reindex --check`: the file on disk differs from a fresh build, or is absent.
+EXIT_MANIFEST_NOT_REBUILT = 8
+EXIT_DRIFT = 9
 
 
 # ---------------------------------------------------------------------------
@@ -266,8 +277,12 @@ def _render_approve(outcome: ApprovalOutcome) -> None:
               f"revoked) -> {old.projection.name} in superseded/scripts/")
         if old.withdrawn_publication_id:
             print(f"  withdrawn:    publication {old.withdrawn_publication_id}")
+    if outcome.publication_id:
+        print(f"  published:    {outcome.publication_id} (execution; "
+              f"manual_verification_required = false)")
     print("  manual verification is separate: `soloctl lib confirm "
           f"{outcome.ref}` once you have checked it")
+    _render_manifest_rebuild(outcome.manifest)
 
 
 def _render_confirm(outcome: ConfirmOutcome) -> None:
@@ -279,8 +294,11 @@ def _render_confirm(outcome: ConfirmOutcome) -> None:
         print("  the records already held a manual verification")
     if outcome.reprojected:
         print(f"  projection:   review line updated in {outcome.projection.name}")
+    if outcome.publication_id:
+        print(f"  published:    {outcome.publication_id} (execution)")
     if not outcome.recorded and not outcome.reprojected:
-        print("  nothing to do")
+        print("  records and projection were already up to date")
+    _render_manifest_rebuild(outcome.manifest)
 
 
 def _render_revoke(outcome: RevokeOutcome) -> None:
@@ -290,6 +308,50 @@ def _render_revoke(outcome: RevokeOutcome) -> None:
     if outcome.withdrawn_publication_id:
         print(f"  withdrawn:    publication {outcome.withdrawn_publication_id}")
     print(f"  projection:   {outcome.relative_projection}")
+    _render_manifest_rebuild(outcome.manifest)
+
+
+def _render_manifest_rebuild(rebuild: ManifestRebuild | None) -> None:
+    if rebuild is None:
+        return
+    if rebuild.written:
+        print(f"  manifest:     rebuilt ({rebuild.entries} listed, "
+              f"{rebuild.runnable} runnable)")
+        return
+    removed = " The stale manifest.json was removed." if rebuild.removed_stale else ""
+    typer.secho(f"WARNING: the change above was made, but the manifest could not "
+                f"be rebuilt: {rebuild.error}.{removed} Fix the cause, then run "
+                f"`soloctl manifest build`.", fg=typer.colors.YELLOW, err=True)
+
+
+def _exit_if_not_rebuilt(rebuild: ManifestRebuild | None) -> None:
+    if rebuild is not None and not rebuild.written:
+        raise typer.Exit(EXIT_MANIFEST_NOT_REBUILT)
+
+
+def _render_build(command: str, result: BuildResult) -> None:
+    artifacts = result.document["artifacts"]
+    state = "written" if result.changed else "unchanged"
+    print(f"soloctl {command} — {result.relative_path} {state} "
+          f"({len(artifacts)} entries)")
+    if "policy" in result.document:
+        runnable = [a["ref"] for a in artifacts if a["runnable"]]
+        print(f"  runnable: {', '.join(runnable) or '(none)'}")
+        for a in artifacts:
+            if not a["runnable"]:
+                print(f"  not runnable: {a['ref']} — {', '.join(a['not_runnable_reasons'])}")
+
+
+def _render_check(command: str, result: CheckResult) -> None:
+    if result.up_to_date:
+        print(f"soloctl {command} — {result.relative_path} is up to date")
+    elif not result.present:
+        typer.secho(f"soloctl {command} — {result.relative_path} is missing; rebuild it",
+                    fg=typer.colors.RED, err=True)
+    else:
+        typer.secho(f"soloctl {command} — {result.relative_path} differs from a fresh "
+                    f"build (drift or a hand edit); rebuild it",
+                    fg=typer.colors.RED, err=True)
 
 
 def _render_lib_status(outcome: StatusOutcome) -> None:
@@ -492,8 +554,9 @@ def lib_approve(
     failed/pending and not approved, 1 refused."""
     from .approval import approve_artifact
     config = _resolve_config(library)
-    _render_approve(_run_lib_op(
-        lambda: approve_artifact(config, artifact, supersedes=supersedes)))
+    outcome = _run_lib_op(lambda: approve_artifact(config, artifact, supersedes=supersedes))
+    _render_approve(outcome)
+    _exit_if_not_rebuilt(outcome.manifest)
 
 
 @lib_app.command("confirm")
@@ -506,7 +569,9 @@ def lib_confirm(
     (approved-unverified -> approved-verified)."""
     from .approval import confirm_artifact
     config = _resolve_config(library)
-    _render_confirm(_run_lib_op(lambda: confirm_artifact(config, artifact, note=note)))
+    outcome = _run_lib_op(lambda: confirm_artifact(config, artifact, note=note))
+    _render_confirm(outcome)
+    _exit_if_not_rebuilt(outcome.manifest)
 
 
 @lib_app.command("revoke")
@@ -519,7 +584,9 @@ def lib_revoke(
     revoked/scripts/ and its name is never reused."""
     from .approval import revoke_artifact
     config = _resolve_config(library)
-    _render_revoke(_run_lib_op(lambda: revoke_artifact(config, artifact, reason=reason)))
+    outcome = _run_lib_op(lambda: revoke_artifact(config, artifact, reason=reason))
+    _render_revoke(outcome)
+    _exit_if_not_rebuilt(outcome.manifest)
 
 
 @lib_app.command("status")
@@ -531,6 +598,52 @@ def lib_status(
     from .approval import artifact_status
     config = _resolve_config(library)
     _render_lib_status(_run_lib_op(lambda: artifact_status(config, artifact)))
+
+
+# ---------------------------------------------------------------------- manifest
+@manifest_app.command("build")
+def manifest_build(
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Write library/manifest.json from the S2-1 records (atomic,
+    deterministic). Exit 0 written or unchanged, 1 refused (nothing written)."""
+    from .catalog import build_manifest
+    config = _resolve_config(library)
+    _render_build("manifest build", _run_lib_op(lambda: build_manifest(config)))
+
+
+@manifest_app.command("check")
+def manifest_check(
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Rebuild the manifest in memory and compare it with the file. Exit 0
+    up to date, 9 differs or missing, 1 refused. Writes nothing."""
+    from .catalog import check_manifest
+    config = _resolve_config(library)
+    result = _run_lib_op(lambda: check_manifest(config))
+    _render_check("manifest check", result)
+    if not result.up_to_date:
+        raise typer.Exit(EXIT_DRIFT)
+
+
+@app.command("reindex")
+def reindex(
+    check: bool = typer.Option(False, "--check",
+                               help="Compare with a fresh build instead of writing"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Rebuild library/index.json (soloctl.index/1): drafts and approved
+    artifacts for search. Exit 0 done/up to date, 9 (--check) differs or
+    missing, 1 refused (nothing written)."""
+    from .catalog import build_index, check_index
+    config = _resolve_config(library)
+    if check:
+        result = _run_lib_op(lambda: check_index(config))
+        _render_check("reindex --check", result)
+        if not result.up_to_date:
+            raise typer.Exit(EXIT_DRIFT)
+        return
+    _render_build("reindex", _run_lib_op(lambda: build_index(config)))
 
 
 # --------------------------------------------------------------------------- tag

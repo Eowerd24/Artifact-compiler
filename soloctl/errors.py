@@ -54,6 +54,12 @@ class RegistryCorruptError(LibraryError):
     never overwritten: fix or remove the file by hand."""
 
 
+class CatalogError(LibraryError):
+    """The manifest or the search index can't be built from the library's
+    current state (WP5c), e.g. a file in drafts/ that isn't a compiled
+    soloctl artifact. Refused; nothing is written."""
+
+
 class TranscriptError(SoloctlError):
     """Base class for canonical transcript rendering/parsing errors."""
 

@@ -24,6 +24,8 @@ TAGS_FILE = "tags.json"
 UCC_EVENTS_DIR = "events"
 UCC_EVENTS_FILE = "artifact-compiler.jsonl"
 IDEMPOTENCY_DB = "idempotency.db"
+MANIFEST_FILE = "manifest.json"
+INDEX_FILE = "index.json"
 
 # Artifact-type subdirectories under every state directory. Emitters land in
 # WP3/4; the directories exist from WP1 so init produces the full layout.
@@ -94,6 +96,17 @@ class LibraryPaths:
         """Operator-curated tag registry (WP4 item 5). Absent means no tags;
         `init` does not create it."""
         return self.resolve(TAGS_FILE)
+
+    @property
+    def manifest_file(self) -> Path:
+        """`soloctl.manifest/1` (WP5c): derived from the S2-1 records and
+        rebuildable; `init` does not create it."""
+        return self.resolve(MANIFEST_FILE)
+
+    @property
+    def index_file(self) -> Path:
+        """`soloctl.index/1` search index (WP5c): derived and rebuildable."""
+        return self.resolve(INDEX_FILE)
 
     @property
     def verification(self) -> Path:

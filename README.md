@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -40,7 +40,15 @@ S2-1 records (the approval authority); `approved/`, `revoked/<kind>/` and
 `superseded/<kind>/` are projections of them. Only scripts can be approved
 for now. PowerShell's `pwsh-parse` became a required check.
 
-Still **not** implemented: a compile/verify/tag ledger event or `ucc.event`, manifest/index, publication from the CLI, or rich review workflow.
+Work Package 5c adds: `library/manifest.json` (`soloctl.manifest/1`, built
+from the records; `soloctl manifest build|check`), publication to the
+`execution` channel in the lifecycle (`lib confirm`, or `lib approve` when
+`manual_verification_required = false`), the search index
+`library/index.json` (`soloctl.index/1`; `soloctl reindex`), and an
+end-to-end test of the MVP definition of done.
+
+Still **not** implemented: a compile/verify/tag/lib ledger event (roadmap
+step 23), a `search` command over the index, or a rich review workflow.
 
 ## Installation
 
@@ -292,8 +300,50 @@ soloctl lib status scripts/disk-audit.sh --library ./library     # read-only, no
 - Exit codes: `0` done, `7` (`approve`) verification recorded but not
   passed, `1` refused (record-store refusals show their `ucc_contracts`
   refusal code, e.g. `[revision_not_found]`).
-- `approve` does not publish (no `ucc.publication`); `revoke` and
-  supersession withdraw a live publication if one exists.
+- **Publication (WP5c)**: `confirm` publishes Bash, Python and PowerShell
+  scripts to the `execution` channel through `ArtifactPort`. With
+  `manual_verification_required = false` in `soloctl.toml`, `approve`
+  publishes instead. SQL is never published. `revoke` and supersession
+  withdraw a live publication.
+- **Manifest (WP5c)**: after every successful `approve`, `confirm` and
+  `revoke`, `library/manifest.json` is rebuilt (the output says
+  `manifest: rebuilt (N listed, M runnable)`). If it can't be rebuilt, the
+  change still stands, the stale manifest is removed (no manifest means
+  nothing is runnable) and the command exits `8`.
+- Exit codes: `0` done, `7` (`approve`) verification recorded but not
+  passed, `8` done but the manifest couldn't be rebuilt, `1` refused.
+
+## `soloctl manifest build | check` and `soloctl reindex`
+
+```bash
+soloctl manifest build --library ./library    # write library/manifest.json
+soloctl manifest check --library ./library    # exit 9 if the file differs or is missing
+soloctl reindex --library ./library           # write library/index.json
+soloctl reindex --check --library ./library   # exit 9 if it differs or is missing
+```
+
+- **`manifest.json`** (`soloctl.manifest/1`, specified in
+  [docs/soloctl-manifest-v1.md](docs/soloctl-manifest-v1.md)) lists every
+  currently approved script (records, not folders) with its IDs, the three
+  hashes (`content_hash`, `entry_sha256`, `file_sha256`), labels, tags,
+  collections, risk flags and a fixed `launcher` argv. `runnable` is true
+  only for Bash/Python/PowerShell that is approved-verified (or approved
+  when `manual_verification_required = false`), published to `execution`,
+  and whose file on disk matches `file_sha256`. Otherwise
+  `not_runnable_reasons` says why. A consumer must still check
+  `file_sha256` right before running.
+- **`index.json`** (`soloctl.index/1`, specified in
+  [docs/soloctl-index-v1.md](docs/soloctl-index-v1.md)) lists drafts and
+  approved artifacts with ref, kind, language, state, description, tags,
+  collections and risk flags, for search. It is never a gate. Only
+  `soloctl reindex` writes it (approved states come from the records, so
+  compile/tag/collection can't), so check it with `reindex --check`.
+- Both files are derived. Each build is atomic and deterministic (no
+  timestamp), so deleting a file and rebuilding it gives the same bytes. A
+  build that refuses writes nothing; it refuses on a record that fails
+  validation, a file in `approved/` that the records don't explain, or
+  (index only) a file in `drafts/` that isn't a compiled artifact. Exit
+  codes: `0` done or up to date, `9` (`check`) drift, `1` refused.
 
 ## Canonical transcript format
 
@@ -418,7 +468,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
   only, unreachable from any port (AST call-site tests). Not an integration surface.
 - **Domain schemas:** `artifact`, `artifact-revision`, `verification`, and `approval` are now authored with fixtures; the remaining Stage 2 set stays queued in standards §17.
 - **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
-- **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only. `soloctl/approval.py` is the only module outside the port that imports `artifact_port`/`artifact_store` (AST-tested); the compile core, tags, collections, `verify` and config stay contract-free.
+- **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only. `soloctl/approval.py` is the only module outside the port that imports `artifact_port`/`artifact_store` (AST-tested); the compile core, tags, collections, `verify` and config stay contract-free. `soloctl/catalog.py` (manifest/index) reads the records only through `approval.approved_revisions`; the assembly in `library/manifest.py`, `library/index.py` and `library/headers.py` is contract-free.
 
 ## Running tests
 
@@ -426,11 +476,12 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-831 tests across configuration, library initialization, transcript
+890 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
-the verification engine, approval/revocation through the records, and the
+the verification engine, approval/revocation through the records, the
+manifest, publication and search index, an end-to-end MVP run, and the
 UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

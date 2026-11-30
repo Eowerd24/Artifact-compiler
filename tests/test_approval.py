@@ -901,9 +901,12 @@ def test_edge_mutates_records_through_the_port_except_verification():
     mutations = {"create_script_revision", "approve_revision", "withdraw_publication",
                  "publish_revision", "record_verification"}
     used = {(recv, m) for recv, m in calls if m in mutations}
+    # WP5c added ("port", "publish_revision"): confirm (or approve without
+    # manual verification) publishes runnable languages through the port.
     assert used == {
         ("port", "create_script_revision"), ("port", "approve_revision"),
-        ("port", "withdraw_publication"), ("port.records", "record_verification"),
+        ("port", "withdraw_publication"), ("port", "publish_revision"),
+        ("port.records", "record_verification"),
     }
 
 

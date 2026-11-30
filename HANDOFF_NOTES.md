@@ -1527,3 +1527,246 @@ specified in `docs/soloctl-manifest-v1.md`. WP5c implements it.
 Still open after this: verification history (recommended: latest-only
 files) and ledger events (recommended: defer to roadmap step 23). The
 search index (`index.json`) gets its own format in WP5c.
+
+---
+
+# Work Package 5c — manifest, publication, search index, end to end (roadmap steps 21, 22, 24)
+
+Built on `docs/manifest-v1` at `90394fe` (PR #14, not merged when this
+started), which holds `docs/soloctl-manifest-v1.md`. Implements that spec
+as written and doesn't revisit its decisions. Baseline 831 passed; now 890.
+
+## What was added
+
+- **Manifest** (step 21): `soloctl manifest build | check` and
+  `library/manifest.json` in `soloctl.manifest/1`, exactly per
+  `docs/soloctl-manifest-v1.md`.
+  - `soloctl/library/manifest.py`: pure, contract-free assembly and
+    serialization. It holds the runnable rule, launchers, languages,
+    ordering and stamp filtering.
+  - `soloctl/approval.py` gains `approved_revisions()`, the read-only record
+    view the manifest is built from. It reuses WP5b's label derivation and
+    projection rendering and needs no actor ID.
+  - `soloctl/catalog.py` (new edge, imports neither the port nor the store)
+    gathers inputs, writes atomically, checks, and provides
+    `rebuild_after_change`.
+- **Publication in the lifecycle** (operator-confirmed):
+  - `lib confirm` publishes Bash, Python and PowerShell to `execution`
+    through `ArtifactPort.publish_revision`.
+  - With `manual_verification_required = false`, `lib approve` publishes
+    instead.
+  - SQL is never published. Revoke and supersede withdraw, as before.
+  - `lib approve|confirm|revoke` rebuild the manifest after a successful
+    change.
+- **Search index** (step 22): `soloctl reindex [--check]` and
+  `library/index.json` in `soloctl.index/1`, specified in the new
+  `docs/soloctl-index-v1.md`. `soloctl/library/index.py` is the pure
+  assembly.
+- **Headers**: `soloctl/library/headers.py` reads `compiled:`,
+  `description:` and `risk-flags:` from a script comment header or `.md`
+  front matter. It's contract-free.
+- **Small additive pieces**:
+  - `LibraryPaths.manifest_file` and `index_file`;
+  - `tags.tag_registry()`;
+  - `CatalogError`;
+  - outcome fields `publication_id` and `manifest` (a `ManifestRebuild`);
+  - CLI exit codes `8` (change done, manifest not rebuilt) and `9`
+    (`check` drift).
+- **Tests**:
+  - `tests/test_manifest.py` (54): pure rule and assembly, the lifecycle,
+    publication, eligibility agreement, refusals, check, rebuild-after-change,
+    index, CLI and boundaries.
+  - `tests/test_end_to_end.py` (1): the MVP definition of done through the
+    real CLI.
+  - One WP5b test changed on purpose:
+    `test_edge_mutates_records_through_the_port_except_verification` now
+    expects `("port", "publish_revision")`.
+
+## Decisions made where the docs were silent
+
+1. **Layering.**
+   - Records are read only in `approval.approved_revisions` (the existing
+     edge). Assembly is pure. `catalog.py` does the I/O.
+   - `approval.py` calls `catalog.rebuild_after_change` through a deferred
+     import, because `catalog` imports `approval`. This is the one import
+     cycle, and it's commented.
+2. **What "a projection the records can't explain" means.**
+   - Entries come from the records. Any non-dot file in `approved/<kind>/`
+     whose ref isn't a currently approved revision refuses the build. So
+     does a revoked revision whose file is still in `approved/` (an
+     interrupted revoke). Re-running `lib revoke` finishes it.
+   - The build also refuses on two approved revisions for one ref, and on
+     an approved revision that isn't a single `scripts/<file>`.
+   - A listed entry whose file is missing or differs is a
+     `projection-mismatch`: listed with `runnable: false`, not refused.
+3. **A failed rebuild after a `lib` change removes the stale manifest.**
+   - The change stands (its records are written). A stale file could still
+     list a just-revoked script as runnable, so it's deleted (no manifest
+     means nothing runs), and the CLI warns and exits `8`.
+   - A direct `manifest build` that refuses writes nothing, as the spec
+     says.
+4. **`description` now reaches the `ucc.artifact` record.**
+   - The spec takes `description` from the record, but WP5b never set one.
+     `lib approve` now passes the draft's header description when it
+     creates the artifact. A placeholder or absent description means none,
+     so the manifest shows `null`.
+   - Supersession doesn't update the artifact record, so it keeps its first
+     description.
+   - Artifacts approved before WP5c have none (`null`).
+5. **Fields read from the revision content.** `risk_flags`, and the
+   `compiled:` stamp that tags and collections are matched against, come
+   from the revision content, not the projection file. They're
+   byte-identical except for the `review:` line, so a mismatched projection
+   can't change them.
+6. **`verification.scope`** is the recorded `evidence.soloctl.scope`, or
+   `null` if absent. It's never derived from the label.
+7. **Top-level collection `members`** list only refs that are listed *and*
+   whose member stamp matches, the same rule as the per-entry
+   `collections`.
+8. **Publication idempotency.**
+   - One key per revision (`soloctl:lib-publish:<rev>`), shared by approve
+     and confirm, so there's only ever one record.
+   - `confirm` publishes even when the records were already verified, which
+     finishes an interrupted confirm.
+   - The rebuild runs after every successful approve, confirm or revoke,
+     including a no-op confirm.
+9. **`manifest check`** treats a missing file as drift (exit `9`). A build
+   rewrites the file only when its bytes change, and always atomically.
+10. **Index choices** (marked in `docs/soloctl-index-v1.md`):
+    - only `soloctl reindex` writes it, because compile/tag/collection must
+      stay contract-free while approved states come from the records;
+    - entries have no `path`;
+    - revoked and superseded artifacts aren't listed;
+    - `.md` is language `markdown`;
+    - a placeholder description is `null`;
+    - a stray or stamp-less file in `drafts/` refuses the build.
+
+## Things that don't map cleanly (flagged, not worked around)
+
+1. **`runnable` vs `verify_execution_eligibility`.**
+   - They agree for every entry across the normal lifecycle under both
+     policies (tested: approve, confirm and revoke over all four script
+     languages).
+   - `runnable ⇒ eligible` always holds. Two cases differ by design:
+     - A projection mismatch: the port doesn't see files, so it's eligible
+       but not runnable (tested).
+     - A policy flip after approval. If the script was approved with
+       `manual_verification_required = false` (published, unverified) and
+       the setting is now `true`, the manifest says
+       `manual-verification-required` while the port still says eligible.
+       The reverse flip leaves approved-unverified scripts `not-published`
+       until `lib confirm`.
+   - There's no `lib publish`/`unpublish` for flips.
+2. **Launchers come from the file extension.** The standards reference
+   says the entrypoint and interpreter come from the execution request,
+   never from a filename. The manifest's extension-derived `launcher` is
+   the operator-locked hint for soloctl's own consumer. It isn't
+   revisited, but a UCC consumer should take this tension into account.
+3. **`executable: true` is still hard-coded** in every content-manifest
+   entry (WP5b flag 2). SQL passes the port's entrypoint check, and is
+   ineligible only because it's never published.
+4. **Publication events.** `publish_revision` emits a `ucc.event` (existing
+   port behavior). There's still no legacy ledger line (step 23).
+5. The roadmap and standards reference weren't changed. These are
+   soloctl-local formats: no `ucc-contracts` schema or gate state changed.
+
+## What was verified, not just asserted
+
+- **Focused tests** for:
+  - every runnable condition, alone and together, and the reason ordering;
+  - the launcher table;
+  - stale tag and collection filtering;
+  - deterministic serialization;
+  - header stamps agreeing with `refs.read_compiled_stamp` for every draft;
+  - each lifecycle step and its publication records, including a confirm
+    interrupted before publishing;
+  - SQL never published;
+  - both policies;
+  - revoke and supersede;
+  - every refusal, each one checked to write nothing;
+  - projection mismatches being listed;
+  - a publication withdrawn behind soloctl's back;
+  - `check` drift;
+  - the failed-rebuild path (the stale file is removed and the CLI exits 8);
+  - atomic writes (spied);
+  - builds writing no record or event;
+  - the index (states, stale tags, strays, ambiguity, determinism);
+  - the CLI exit codes;
+  - the contract-free import check (subprocess).
+- **`runnable` vs the port.** For every listed entry, after every step of
+  approve, confirm and revoke over Bash, Python, SQL and PowerShell, under
+  both policies, `runnable == verify_execution_eligibility(...).eligible`.
+  For a projection mismatch, `runnable ⇒ eligible`.
+- **End to end** (`tests/test_end_to_end.py`), through the real CLI:
+  - import a two-conversation ChatGPT export, then `--list` and select one;
+  - compile, tag, collect, verify, then approve three scripts;
+  - confirm the Python one, then `manifest check`;
+  - the consumer step: check `file_sha256`, substitute the absolute path
+    into `launcher`, and actually run it (python3 is this interpreter on an
+    isolated PATH), with the port saying eligible;
+  - revoke, after which the entry is gone and the port says ineligible;
+  - `reindex`, then delete both files: `check` exits 9, and the rebuild is
+    byte-identical.
+- **Mutation-checked: 44/44 caught, and a no-op control passes** (890
+  passed). Each mutation was applied to a scratch copy, and the full suite
+  ran with that copy first on `PYTHONPATH` (the harness checks the copy's
+  `soloctl` is the one imported).
+  - The first run's control **failed**:
+    `test_vendor_export.py::test_tracked_vendor_export_set_is_exact` runs
+    `git ls-files`, and the copies had no git repo. Four "caught" results
+    were caught only by that test.
+  - With each copy given its own throwaway repo, the control passed and 3
+    mutations survived:
+    - a withdrawn publication counted as live;
+    - stamp-less drafts indexed (masked by the pure module's backup check);
+    - the index keeping stale tags.
+  - Tests were added for each, and the full set was re-run: 44/44.
+  - The mutations cover:
+    - all four runnable conditions, policy ignored, unsorted reasons, the
+      PowerShell launcher, SQL counted as runnable;
+    - stale tags, unfiltered or unsorted collections, the serialization
+      format;
+    - confirm not publishing, approve publishing wrongly or never, SQL
+      published, a non-deterministic publish key;
+    - rebuild skipped after approve or revoke, description not recorded;
+    - unexplained approved files accepted, dotfiles not skipped, revoked
+      revisions listed, an assumed disk hash, a non-scripts revision
+      accepted, an untyped schema failure;
+    - the stale manifest kept, always rewriting, `check` writing, a
+      non-atomic write;
+    - index stamp, ambiguity, dotfile and state checks;
+    - four header-parsing rules;
+    - the three CLI exit paths.
+- The full suite ran in an independent fresh clone of the pushed branch
+  (see the PR).
+- **Not verified:** real `shellcheck` and `pwsh` (faked, as in WP5b).
+
+## Known limitations
+
+- **Policy flips** (above). There's no command to publish or withdraw
+  without approve, confirm or revoke.
+- **The index can be stale** until `soloctl reindex`. `reindex --check`
+  tells you. There's no `soloctl search` command yet.
+- **Crash windows.** A crash after a record but before the rebuild leaves
+  the manifest stale until the command is re-run. Re-running replays the
+  record writes through their keys, then rebuilds. `soloctl manifest
+  check` detects it.
+- **Build cost.** Each build re-reads every revision and redoes the
+  superseded detection, which is O(revisions²) in the worst case. That's
+  fine for one operator.
+- **Consumers.** A consumer must re-check `file_sha256` immediately before
+  running (spec). The manifest is a snapshot.
+- **Still open:** verification history (recommended latest-only) and events
+  (deferred to step 23).
+
+## Next steps
+
+1. Roadmap step 23 (ledger): `lib.*`, compile, verify, tag and collection
+   events, and a manifest-rebuilt line if wanted.
+2. A `soloctl search` (or `lib search`) over `index.json`
+   (COMPILER_PLAN §4 `lib list|show|search`).
+3. A `lib reproject` (WP5b next step 2), and possibly
+   `lib publish`/`unpublish` for the policy-flip case.
+4. Upstream questions, unchanged from WP5b: a port method for verification
+   records, a manual-verification field, and per-entry `executable`.
+5. Confirm real `shellcheck` and `pwsh` behavior on a machine that has them.
