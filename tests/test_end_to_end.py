@@ -170,3 +170,25 @@ def test_mvp_definition_of_done(workspace):
         assert (library / name).read_bytes() == data, name
     run("manifest", "check")
     run("reindex", "--check")
+
+    # 13. Step 23: the audit trail. One v1 line per command that changed
+    #     something (reads, checks and unchanged builds wrote none), and every
+    #     ucc.event — the port's included — has a legacy counterpart: either
+    #     the line's own event_id or one of its port event_ids.
+    lines = [json.loads(x) for f in sorted((library / "ledger").glob("*.jsonl"))
+             for x in f.read_text(encoding="utf-8").splitlines()]
+    assert [x["action"] for x in lines] == [
+        "transcript.import", "lib.compile", "lib.tag.add", "lib.collection.create",
+        "lib.collection.add", "lib.verify", "lib.verify", "lib.verify",
+        "lib.approve", "lib.approve", "lib.approve", "lib.confirm", "lib.revoke",
+        "lib.reindex", "lib.manifest.build", "lib.reindex"]
+    assert {x["status"] for x in lines} == {"ok"}
+    linked = {x["links"].get("event_id") for x in lines} | {
+        e for x in lines for e in x["links"].get("event_ids", [])}
+    events = [json.loads(x) for x in
+              (library / "events" / "artifact-compiler.jsonl").read_text().splitlines()]
+    assert {e["event_id"] for e in events} <= linked
+    instance = json.loads((library / "instance.json").read_text())["instance_id"]
+    assert {e["producer"]["instance_id"] for e in events} == {instance}
+    assert {e["actor"]["id"] for e in events} == {ACTOR}
+    assert len((library / "events.jsonl").read_text().splitlines()) == 1

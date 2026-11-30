@@ -5,11 +5,11 @@ scrub-pattern loading, whole-text secret scanning, and log-time redaction
 that the extractor and the import command both need. append_event() is a
 deliberately small JSONL appender for the one event WP2 needs
 (transcript.import) — it is not the full ULID/actor/action/target audit
-envelope from the 0.1.0 archive. That richer schema (event types for
-compile/approve/verify/revoke/tag/collection, command invocation ids,
-before/after state) is Phase 20 (ledger & auditability) work and should
-replace this once that work package is scoped, not be grown here
-incrementally.
+envelope from the 0.1.0 archive. It stays byte-for-byte as it is: the
+frozen `events.jsonl` line is kept for compatibility (AGENTS.md, "the
+legacy writer stays as it is"). The full v1 envelope is roadmap step 23,
+implemented in soloctl/ledger_v1.py (docs/soloctl-ledger-v1.md), which
+reuses the scrub functions below.
 """
 from __future__ import annotations
 

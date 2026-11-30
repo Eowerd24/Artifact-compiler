@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -47,8 +47,16 @@ from the records; `soloctl manifest build|check`), publication to the
 `library/index.json` (`soloctl.index/1`; `soloctl reindex`), and an
 end-to-end test of the MVP definition of done.
 
-Still **not** implemented: a compile/verify/tag/lib ledger event (roadmap
-step 23), a `search` command over the index, or a rich review workflow.
+Roadmap step 23 adds: the ledger
+([docs/soloctl-ledger-v1.md](docs/soloctl-ledger-v1.md)). Every command
+that changes something or is refused writes one line in the
+`LEDGER_SCHEMA.md` v1 envelope to `library/ledger/YYYY-MM.jsonl` plus a
+`ucc.event`; `operator_actor_id` is now required for every such command
+(breaking), and a failed audit append exits `10`. See
+[The ledger](#the-ledger-roadmap-step-23).
+
+Still **not** implemented: a ledger reader or SQLite index, a `search`
+command over the index, or a rich review workflow.
 
 ## Installation
 
@@ -80,9 +88,17 @@ library/
 ├── collections/
 ├── verification/
 ├── canonical/artifact-compiler/  # authoritative S2-1 records + immutable content
-├── events/artifact-compiler.jsonl
-└── events.jsonl
+├── events/artifact-compiler.jsonl   # ucc.events
+├── ledger/YYYY-MM.jsonl            # v1 ledger (step 23; created on the first audited command)
+├── instance.json                   # this library's producer instance ID (step 23)
+└── events.jsonl                    # frozen transcript.import lines (compatibility)
 ```
+
+`instance.json` (`{"schema": "soloctl.instance/1", "instance_id": "act_…"}`)
+is created once and never regenerated; every `ucc.event` the library
+produces names it as `producer.instance_id`. An older library gains it on
+its next `soloctl init`, and audited commands refuse until it has one. A
+corrupt file is refused, never replaced.
 
 `--library` defaults to `./library` (or `library_root` from `soloctl.toml`
 if present). All writes are constrained to the resolved library root —
@@ -127,7 +143,11 @@ soloctl import export.zip --library ./library --conversation conv-abc123 --dry-r
   gets `-2`, `-3`, ... appended.
 - Every real (non-dry-run) import attempt appends one `transcript.import`
   event to `library/events.jsonl` — `"result": "ok"` on success,
-  `"result": "refused"` if a secret was found.
+  `"result": "refused"` if a secret was found. That line is frozen
+  (byte-for-byte as before); since step 23 the import also writes a v1
+  ledger line and its `transcript.import_*` `ucc.event`.
+- A real import needs `operator_actor_id` (step 23); `--dry-run` and
+  `--list` don't.
 
 ## `soloctl compile`
 
@@ -157,8 +177,11 @@ soloctl compile library/transcripts/2026/10/forge-provisioning.md --library ./li
   as `unsupported-emitter`, not as missing.
 - `--dry-run` prints the same plan (same names) and writes nothing.
 - Drafts are written non-executable (mode `0600`).
-- No ledger event is appended yet, in either mode (see `HANDOFF_NOTES.md`,
-  WP4 open decision).
+- A real compile that writes drafts appends a `lib.compile` ledger line
+  and an `artifact.drafts_compiled` event; a real secret refusal appends a
+  `denied` line and `artifact.compile_refused` (pattern label and line
+  only). A compile that writes nothing, and every dry run, appends nothing.
+  A real compile needs `operator_actor_id`.
 - No library-level dedup yet: there is no hash index until manifest/index
   lands, so compiling the same transcript twice writes `-2` drafts.
 
@@ -199,7 +222,10 @@ soloctl collection list --library ./library
   file; `tag add`/`collection add` refuse until you remove them. A file
   that's gone shows as `MISSING`; `remove` still cleans it up.
 - A corrupt `tags.json` or collection file is refused and left as it is.
-- No ledger event is written (same open decision as `compile`).
+- A change appends a `lib.tag.*` / `lib.collection.*` ledger line and an
+  `artifact.tags_changed` / `artifact.collection_changed` event, and needs
+  `operator_actor_id`. A no-op (a tag that's already there, re-creating an
+  unchanged collection) and the read-only `list`/`show` write nothing.
 
 ## `soloctl verify`
 
@@ -239,8 +265,11 @@ soloctl verify scripts/largest-tables.sql --timeout 20 --library ./library      
   the file on disk.
 - Automatic verification never implies manual verification, and `verify`
   approves nothing. The result file is not an S2-1 `ucc.verification`
-  record and writes no ledger line or event; `lib approve` turns the current
-  result into one.
+  record; `lib approve` turns the current result into one.
+- Every run appends a `lib.verify` ledger line (`ok` / `fail` / `partial`
+  for passed / failed / inconclusive) and an `artifact.draft_verified`
+  event, so the history lives in the ledger while the result file keeps the
+  latest run. It needs `operator_actor_id`.
 
 ## `soloctl lib approve | confirm | revoke | status | reproject`
 
@@ -254,7 +283,10 @@ operator_actor_id = "act_…"   # the actor ID you were issued: act_ + 26 Crockf
 
 soloctl never generates or guesses it. A malformed value (or the docs'
 placeholder `act_01JXXXXXXXXXXXXXXXXXXXXXXX`) is a config error at load
-time; a missing one only stops the `lib` commands that write records.
+time. Since step 23 a missing one stops every command that writes audit
+events (all `lib` commands except `status` and `reproject --dry-run`, and
+import, compile, verify, tag/collection changes, `manifest build`,
+`reindex`), before it does anything.
 
 ```bash
 # 1. Fill in the draft's `verify-with:` line (how you check it), then verify.
@@ -328,7 +360,15 @@ soloctl lib reproject --library ./library
     needs `operator_actor_id`.
   - `--dry-run` lists the changes. The manifest is rebuilt afterwards.
 - Exit codes: `0` done, `7` (`approve`) verification recorded but not
-  passed, `8` done but the manifest couldn't be rebuilt, `1` refused.
+  passed, `8` done but the manifest couldn't be rebuilt, `1` refused,
+  `10` done but an audit trace is missing.
+- **Ledger (step 23)**: each command appends one `lib.approve|confirm|
+  revoke|reproject` line whose `links` name the records and the port's
+  own `ucc.event`s (`event_ids`); approve, confirm and revoke add no event
+  of their own, `reproject` adds `artifact.projections_rebuilt`. A gate
+  refusal (exit `1` or `7`) is a `denied` line; a confirm that changes
+  nothing, a reproject with nothing to do and `reproject --dry-run` write
+  nothing.
 
 ## `soloctl manifest build | check` and `soloctl reindex`
 
@@ -361,6 +401,71 @@ soloctl reindex --check --library ./library   # exit 9 if it differs or is missi
   validation, a file in `approved/` that the records don't explain, or
   (index only) a file in `drafts/` that isn't a compiled artifact. Exit
   codes: `0` done or up to date, `9` (`check`) drift, `1` refused.
+- A build that changed the file appends a `lib.manifest.build` /
+  `lib.reindex` ledger line and an `artifact.manifest_built` /
+  `artifact.index_built` event (and needs `operator_actor_id`); an
+  unchanged build, `manifest check` and `reindex --check` write nothing.
+  The automatic rebuild inside `lib approve|confirm|revoke` has no line of
+  its own (`params.manifest_rebuilt` records it).
+
+## The ledger (roadmap step 23)
+
+Specified in [docs/soloctl-ledger-v1.md](docs/soloctl-ledger-v1.md).
+Every command run that changes something or is refused leaves two audit
+traces, written after the change once the outcome is known:
+
+1. one line in the `LEDGER_SCHEMA.md` v1 envelope in
+   `library/ledger/YYYY-MM.jsonl` (rotated by the entry's own timestamp;
+   directory `0750`, files `0640`; one `write()` on an `O_APPEND`
+   descriptor, then `fsync`):
+
+   ```json
+   {"v":1,"id":"01JD…","ts":"2026-11-30T14:02:11.482+01:00","tool":"soloctl",
+    "actor":"human:act_01J…","action":"lib.compile","target":"transcript:transcripts/2026/11/x.md",
+    "params":{"drafts":3,"written":3,…},"status":"ok","duration_s":0.041,
+    "artifacts":["artifacts/drafts/scripts/a.sh",…],
+    "links":{"event_id":"evt_01J…","operation_id":"op_01J…"}}
+   ```
+
+2. a `ucc.event` in `library/events/artifact-compiler.jsonl`, whose actor
+   is you (`operator_actor_id`) and whose producer instance is the
+   library's `instance.json`. Draft-level commands use operation
+   placeholder subjects (`artifact_compile_operation`,
+   `artifact_verify_operation`, `artifact_curation_operation`,
+   `library_maintenance_operation`); record mutations keep their real
+   records.
+
+| Command | `action` | `ucc.event` |
+|---|---|---|
+| `import` | `transcript.import` | `transcript.import_completed` / `_refused` (plus the frozen `events.jsonl` line) |
+| `compile` | `lib.compile` | `artifact.drafts_compiled` / `artifact.compile_refused` |
+| `verify` | `lib.verify` | `artifact.draft_verified` |
+| `tag add` / `remove` | `lib.tag.add` / `.remove` | `artifact.tags_changed` |
+| `collection create` / `add` / `remove` | `lib.collection.*` | `artifact.collection_changed` |
+| `lib approve` / `confirm` / `revoke` | `lib.approve` / `.confirm` / `.revoke` | the port's own events, linked as `links.event_ids` |
+| `lib reproject` | `lib.reproject` | `artifact.projections_rebuilt` (+ the port's, for an owed withdrawal) |
+| `manifest build` | `lib.manifest.build` | `artifact.manifest_built` |
+| `reindex` | `lib.reindex` | `artifact.index_built` |
+
+- `status`: `ok` the change was made; `denied` a secret refusal (import,
+  compile) or an approval-gate refusal (`lib` exit `1`/`7`); `fail` /
+  `partial` a failed / inconclusive verify; `partial` a change whose
+  manifest rebuild failed (exit `8`); `error` an unexpected exception
+  after the command began (it still propagates).
+- `params`, `links`, `artifacts` and `note` are scrubbed with the library's
+  scrub patterns before writing; `params` is capped at 4 KB and an entry
+  over 8 KB becomes the minimal `ledger.error` entry. Artifact content
+  never goes into the ledger; a secret refusal records the pattern label
+  and line only.
+- Commands that change nothing write nothing: dry runs, read-only commands
+  and idempotent no-ops. So do refusals of bad arguments (an unknown
+  artifact, a bad tag name, a missing actor, an uninitialized library).
+- **Exit `10`**: the change was made (or the refusal decided) but a trace
+  couldn't be appended. The other traces are still written, the message
+  names the missing one, and nothing is rolled back. There is no repair
+  command in v1.
+- **Breaking:** `operator_actor_id` is required for every audited command;
+  without it the command refuses before doing anything (exit `1`).
 
 ## Canonical transcript format
 
@@ -468,8 +573,9 @@ Uses the **ucc-contracts v0.3.0** contracts release. The exact D8 export set is 
 primitives — no domain code). `tests/contracts/` asserts this repo's own
 (de)serialization and validation matches the pinned contracts exactly;
 bumping the vendored copy is deliberate and version-gated, never silent.
-Every real import also dual-writes a `ucc.event` to `library/events/` alongside
-the legacy `transcript.import` ledger event in `library/events.jsonl`.
+Every audited command dual-writes a v1 ledger line to `library/ledger/` and
+a `ucc.event` to `library/events/` (step 23); `import` also keeps the frozen
+legacy `transcript.import` line in `library/events.jsonl`.
 
 ## Standalone status and limitations
 
@@ -477,8 +583,10 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 
 - **Shared contracts:** `ucc-contracts v0.3.0`. The vendor is copied only from upstream, never hand-edited.
 - **Entity IDs:** S2-1 Artifact mutations and events use real `art_`/`rev_`/`ver_`/`apr_`/`pub_` ULIDs. Legacy transcript-import events still use the documented operation subject until S2-5 completes the remaining D4 cutover.
-- **Events are dual-written:** the legacy ledger *and* a schema-conformant `ucc.event`
-  stream. Neither replaces the other yet.
+- **Events are dual-written:** the v1 legacy ledger *and* a schema-conformant `ucc.event`
+  stream, for every audited command, including the port's record mutations
+  (step 23 closed that gap). Neither replaces the other. Events name the real
+  operator and the library's one instance ID; none is made up.
 - **`producer_sequence`** is per-producer, not globally ordered, and not race-safe under
   concurrent writers (matching the legacy ledgers).
 - **Fenced paths:** direct-infrastructure and shell paths are retained for standalone use
@@ -493,12 +601,12 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-918 tests across configuration, library initialization, transcript
+1025 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
 the verification engine, approval/revocation through the records, the
-manifest, publication and search index, an end-to-end MVP run, and the
-UCC contracts/ports. Versioned fixtures live under
+manifest, publication and search index, the v1 ledger and its dual-write,
+an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

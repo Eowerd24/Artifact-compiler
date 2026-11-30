@@ -1940,3 +1940,180 @@ Pre-existing problems this fixes, found while designing it:
 1. The port's mutation events had no legacy line, so dual-write was broken.
 2. `transcript.import_*` `ucc.event`s used a made-up actor ID, and every
    event got a made-up producer instance (AGENTS.md §1.2).
+
+---
+
+# Roadmap step 23: the ledger (implemented, 2026-11-30)
+
+Implements `docs/soloctl-ledger-v1.md` exactly, on `docs/ledger-v1` at
+`ea05044` (PR #17, not merged when this started; it holds the spec).
+Baseline 918 passed; now 1025.
+
+## What was added
+
+- **`soloctl/ledger_v1.py`**: the v1 writer, rebuilt from the reference
+  writer in `soloctl-0.1.0.tar.gz` (read from the archive; the bundle isn't
+  committed). Same envelope, field order, bare Crockford ULID, local `ts`
+  with offset and milliseconds, monthly rotation by the entry's own `ts`,
+  one `write()` on an `O_APPEND` descriptor then `fsync`, directory `0750`
+  and files `0640` (chmod/fchmod on creation, so the umask can't loosen or
+  tighten them), `params`/`links`/`note` scrubbed with the library's
+  patterns, the 4 KB `params` cap and the 8 KB `ledger.error` fallback.
+  Contract-free. Differences from the prototype, all deliberate:
+  - it **raises** (`LedgerWriteError`) instead of swallowing (spec §1, §6);
+  - an invalid `status` (or empty actor/action/target) raises `LedgerError`
+    instead of being rewritten to `error` (a strict writer: it's an edge
+    bug, not an outcome);
+  - `artifacts` are scrubbed too (they're paths, but cheap insurance);
+  - a short `write()` raises;
+  - the ULID generator is lock-protected.
+- **`soloctl/library/instance.py`** and `init`: `library/instance.json`
+  (`soloctl.instance/1`) created once by `init_library`, never regenerated;
+  a corrupt file is refused, never replaced. Older libraries gain it on
+  `init`. The ID is `act_` + `ledger_v1.new_ulid()` (contract-free, because
+  `library/repository.py` must stay contract-free; a test checks it is the
+  `ucc_contracts` `act_` form).
+- **`soloctl/ucc_events.py`**: `actor_id`, `instance_id` and `subject` are
+  required. The made-up `act_` fallback and the fresh instance ID per event
+  are gone; a missing actor raises `MissingOperatorActorError`, a missing
+  instance `MissingInstanceError`. `build_event` and `append_event` are
+  split so the edge can build/validate first and link the `event_id`.
+- **`soloctl/artifact_port.py`**: a mutation loads the instance ID **before**
+  touching anything (refusal `validation_error` without one) and reports
+  each event it emits to an injected `on_event` callback.
+- **`soloctl/audit.py`** (edge): `open_auditor` (actor + instance, before
+  any work), `Auditor.record` (build/validate the event → append the v1
+  line → append the event; a failed append is collected, the others still
+  written), `raise_if_incomplete` (exit 10), `record_unexpected` (`error`).
+- **`soloctl/services.py`** (edge): audited `perform_*` wrappers for
+  compile, verify, tag add/remove, collection create/add/remove, lib
+  approve/confirm/revoke/reproject, manifest build and reindex.
+  `cli.perform_import` audits import itself (it already was the service).
+  The CLI calls the wrappers; the core functions stay unaudited.
+- **`approval.py`**: approve/confirm/revoke/reproject take `on_event`, passed
+  to the port. `check_revoke_reason` was extracted so the wrapper can refuse
+  a bad `--reason` before the actor check, as before.
+- **`idempotent_import.py`**: `requested_by` is now `operator_actor_id`
+  (it was a fresh made-up `act_`, the same AGENTS.md §1.2 problem the spec
+  fixed for events). An import whose only failure is a missing audit trace
+  still completes the idempotency record, so a retry replays.
+- **CLI**: exit 10 (`EXIT_AUDIT_INCOMPLETE`) renders the outcome (or the
+  refusal), then `AUDIT INCOMPLETE: … missing <trace>`. A real secret
+  refusal now says "Nothing was written except the audit of this refusal".
+  `VERIFY_EXIT`, `EXIT_MANIFEST_NOT_REBUILT` and `EXIT_DRIFT` moved to
+  `services` and are re-exported from `cli` unchanged.
+
+## Decisions made where the spec was silent
+
+1. **Which refusals are audited.** §3 says refusals are audited; §4 says
+   refusals "before any input is read (bad arguments, an uninitialized
+   library, a missing actor)" write nothing, and names two `denied` cases.
+   Implemented: audited refusals are the **secret refusals** (import,
+   compile) and **approval-gate refusals**: any `ApprovalError` from `lib
+   approve|confirm|revoke|reproject`, except `UnsupportedApprovalKindError`
+   (approving a prompt is an argument check) and the bad-`--reason` check.
+   Everything else (unknown artifact, bad tag/collection name, collection
+   conflict, corrupt registry, catalog errors, verify refusals) writes
+   nothing, like bad arguments. *For the operator:* extending `denied` to
+   confirm/revoke/reproject goes a little beyond §4's table (which only
+   names approve); it follows §3's "or is refused".
+2. **Gate refusals have no `ucc.event`.** The catalog gives approve/
+   confirm/revoke "none extra", so a gate refusal before any record write
+   (e.g. verify-with still a placeholder) has the legacy line only. A
+   refusal after port writes (exit 7) links the port's `revision_created`
+   event. `reproject`'s refusal also has no event: its only type,
+   `artifact.projections_rebuilt`, would claim a rebuild. *For the operator:*
+   if every refusal must have a `ucc.event`, that needs new event types
+   (e.g. `artifact.approval_refused`), which is a spec change.
+3. **Linking the port's events.** A port command has several events and no
+   command event, so its line carries `links.event_ids` (in order) instead
+   of a single `event_id`; `event_id` stays "the command's own event".
+   Reproject has both. Record IDs: `revision_id`, `approval_id`,
+   `verification_id`, `publication_id`, plus `superseded_revision_id`,
+   `revocation_id`, `withdrawn_publication_id(s)` where they apply. Port
+   commands have no `operation_id` link: the port mints one per mutation,
+   and passing one in would change its idempotency fingerprint.
+4. **No-ops.** confirm: nothing recorded, re-projected or emitted, and the
+   manifest rebuilt fine. reproject: no steps and the manifest rebuilt fine.
+   builds: `BuildResult.changed` false. compile: no draft written. verify is
+   never a no-op (it rewrites the result file every run).
+5. **Targets.** A refused import has no saved transcript, so its target is
+   `library` (the source path is in `params.source`, scrubbed). A compile
+   of a transcript outside the library uses its path as given
+   (`transcript:/abs/…`), matching compile's own source label.
+6. **`error`.** A non-`SoloctlError` exception from a wrapped command gets
+   an `error` line (no `ucc.event`: the catalog has no type for it) and
+   propagates unchanged; if that line can't be written either, a note is
+   added to the exception. For lib commands, a `SoloctlError` that isn't a
+   gate refusal also gets `error` when the port already emitted events (a
+   change began).
+7. **Instance check order.** The actor is checked first, then the instance,
+   both before any work. A missing `instance.json` reads as "run `soloctl
+   init`", the same message as an uninitialized library.
+8. **`duration_s`** is recorded for every line (optional in the envelope).
+
+## Tests changed deliberately (they ran without an actor or instance)
+
+- `tests/conftest.py` (new): `TEST_ACTOR` and an `operator_toml` fixture
+  that writes a `soloctl.toml` with the actor into the test's tmp dir.
+- `test_compile.py` (4 CLI tests), `test_tags_collections.py` (2),
+  `test_verification.py` (3): now use `operator_toml`, because those CLI
+  commands write events and need the actor. Assertions unchanged.
+- `test_markdown_importer.py`, `test_ucc_events.py`,
+  `test_idempotent_import.py`: their `_config` helper sets
+  `operator_actor_id`; real imports need it. Assertions unchanged.
+- `test_dry_run_no_write.py::test_secret_real_run_still_logs_refusal`: the
+  config has the actor, and it now also checks the v1 `denied` line and
+  that the secret isn't in it. The dry-run test is unchanged and passes.
+- `test_artifact_port.py`: `_port` creates `instance.json` the way `init`
+  does (the port refuses mutations without it); two tests added (refusal
+  without an instance writes nothing; events carry the instance and reach
+  `on_event`).
+- `test_end_to_end.py`: one step appended checking the whole run's audit
+  trail (one line per changing command, every `ucc.event` linked from a
+  line, one instance, the real actor).
+- The existing dry-run/no-event invariant tests all pass unmodified.
+
+## What was verified, not just asserted
+
+- **`tests/test_ledger.py`** (101 tests): the writer's envelope and
+  field order, formats, one write then fsync on an `O_APPEND` fd (spied),
+  modes under a `077` umask, rotation, refusing bad entries, every write
+  failure raising, scrubbing (built-in and library patterns), the caps and
+  fallback, ULID form/order; instance creation/idempotence/corruption/older
+  libraries; the actor requirement for all 15 audited command forms (exit
+  1, library byte-identical) and no actor needed for 10 dry-run/read forms
+  (library byte-identical); no module calls `new_id("act")`; one focused
+  test per catalog action (action, target, status, exit, params, links,
+  the paired event, its placeholder subject, real actor, instance) including
+  denied/partial/fail/7/8 paths and every no-op; exit 10 for a missing v1
+  line, a missing `ucc.event`, a missing `events.jsonl` line, an audited
+  refusal, a port command and an idempotent import (which then replays);
+  the `error` status; argument refusals writing nothing; the edge boundary.
+- **Mutation-checked: 55/55 caught, and the no-op control passes (the first run caught 54/55; the survivor, the manifest build's `runnable` param, got an assertion)**, run on a scratch copy against the focused
+  ledger, end-to-end, port, dry-run, ucc_events, idempotent-import and
+  init tests. The mutations cover the writer (caps, fsync, modes,
+  O_APPEND, each scrub, status check, rotation, short write, fallback, ts
+  precision), the auditor (exit omission, event link, operation link,
+  subject kind, swallowed failures, exit-10 raise, actor prefix, actor
+  check), the instance in events and the port, `on_event`, every no-op
+  guard, the status map, exit 7, which refusals are audited, `event_ids`,
+  dry-run reproject, the `error` line, argument refusals, exit 10's code,
+  import's three traces and dry-run exemption, `requested_by`, the
+  idempotent audit-gap path, and instance creation/validation.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- **A port event that can't be appended** (e.g. `library/events` broken)
+  still raises out of the port as before: the record is written, the
+  idempotency entry stays in flight (retry refuses `outcome_unknown`), and
+  the wrapper writes an `error` line. It isn't mapped to exit 10, because
+  the port is the contract implementation and must not swallow.
+- **`record_verification` has no port event** (WP5b gap, unchanged), so a
+  confirm that only recorded a manual verification is linked by
+  `verification_id` alone.
+- **Breaking for existing libraries:** run `soloctl init` once (adds
+  `instance.json`) and add `operator_actor_id` to `soloctl.toml`.
+- Not in v1 (spec §8): a ledger reader/query CLI, a SQLite index,
+  `ledger.error` repair, moving old `events.jsonl` history.

@@ -152,9 +152,46 @@ class VerificationError(SoloctlError):
 
 
 class MissingOperatorActorError(ConfigError):
-    """A record-writing command (`soloctl lib approve|confirm|revoke`) needs
-    `operator_actor_id` in soloctl.toml and it isn't set. Raised before any
-    record is touched; soloctl never generates or guesses an actor ID."""
+    """An event-writing command needs `operator_actor_id` in soloctl.toml
+    and it isn't set (docs/soloctl-ledger-v1.md §5: import, compile, verify,
+    tag/collection changes, `lib *`, `manifest build`, `reindex`). Raised
+    before any work; soloctl never generates or guesses an actor ID. Dry runs
+    and read-only commands don't need it."""
+
+
+class MissingInstanceError(LibraryError):
+    """The library has no usable `instance.json` (`soloctl.instance/1`), so
+    there is no `producer.instance_id` for its `ucc.event`s. Raised before
+    any work; `soloctl init` creates the file (it is idempotent and adds it
+    to older libraries). soloctl never invents a per-event instance ID."""
+
+
+class LedgerError(SoloctlError):
+    """The v1 ledger writer was given an entry it can't write (an invalid
+    `status`, or a field of the wrong type). A programming error at the
+    edge; nothing was appended."""
+
+
+class LedgerWriteError(LedgerError):
+    """Appending to `library/ledger/YYYY-MM.jsonl` failed (the directory or
+    file couldn't be created or written, or the write was short). Raised,
+    never swallowed: docs/soloctl-ledger-v1.md §1 and §6."""
+
+
+class AuditIncompleteError(SoloctlError):
+    """Exit 10 (docs/soloctl-ledger-v1.md §6): the command ran (a change was
+    made, or a refusal was decided) but at least one audit trace couldn't be
+    appended. Nothing is rolled back. `missing` names each missing trace;
+    `outcome` carries the command's result when the change succeeded, and
+    `refusal` the original refusal when the command was refused."""
+
+    def __init__(self, message: str, *, missing: tuple[str, ...],
+                 outcome: object = None,
+                 refusal: BaseException | None = None) -> None:
+        self.missing = missing
+        self.outcome = outcome
+        self.refusal = refusal
+        super().__init__(message)
 
 
 class ApprovalError(SoloctlError):
