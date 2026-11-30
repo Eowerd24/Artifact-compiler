@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -55,8 +55,13 @@ that changes something or is refused writes one line in the
 (breaking), and a failed audit append exits `10`. See
 [The ledger](#the-ledger-roadmap-step-23).
 
-Still **not** implemented: a ledger reader or SQLite index, a `search`
-command over the index, or a rich review workflow.
+Browsing adds: `soloctl lib list|search|show`
+([docs/soloctl-browse.md](docs/soloctl-browse.md)), read-only views of the
+library as it is now. See
+[`soloctl lib list | search | show`](#soloctl-lib-list--search--show).
+
+Still **not** implemented: a ledger reader or SQLite index, full-text
+search, or a rich review workflow.
 
 ## Installation
 
@@ -370,6 +375,32 @@ soloctl lib reproject --library ./library
   nothing, a reproject with nothing to do and `reproject --dry-run` write
   nothing.
 
+## `soloctl lib list | search | show`
+
+Read-only browsing ([docs/soloctl-browse.md](docs/soloctl-browse.md)). No
+actor ID needed; nothing is written, not even a ledger line.
+
+```bash
+soloctl lib list --library ./library                          # drafts + approved
+soloctl lib list --state approved --tag disk --library ./library
+soloctl lib search disk fleet --kind scripts --library ./library
+soloctl lib show scripts/disk-audit.sh --library ./library    # any state, revoked too
+soloctl lib list --json --library ./library                   # index entries as JSON
+```
+
+- `list` and `search` build the index in memory each time, so they never
+  show a stale `index.json`. Their scope is the index's: drafts and
+  currently approved artifacts.
+- Filters: `--kind`, `--language`, `--state` (`approved` means either
+  approved label), `--tag`, `--collection`, `--risk`. A filter that can
+  never match is refused (exit 1); no hits is exit 0.
+- `search` matches every term, case-insensitively, against the metadata
+  (ref, kind, language, state, description, tags, collections, risk
+  flags). It doesn't search file bodies; use grep for that.
+- `show` prints the header, current tags and collections, what the
+  records say (as `lib status`), and for an approved script whether the
+  manifest lets it run and why not.
+
 ## `soloctl manifest build | check` and `soloctl reindex`
 
 ```bash
@@ -601,12 +632,13 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1025 tests across configuration, library initialization, transcript
+1077 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
 the verification engine, approval/revocation through the records, the
 manifest, publication and search index, the v1 ledger and its dual-write,
+browsing (`lib list|search|show`),
 an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

@@ -60,6 +60,13 @@ class CatalogError(LibraryError):
     soloctl artifact. Refused; nothing is written."""
 
 
+class InvalidFilterError(LibraryError):
+    """A `lib list` / `lib search` filter or search term can't match
+    anything by construction (an unknown kind, language or state, an
+    invalid tag or collection name, an empty term). Refused rather than
+    answered with an empty list that looks like "nothing there"."""
+
+
 class TranscriptError(SoloctlError):
     """Base class for canonical transcript rendering/parsing errors."""
 

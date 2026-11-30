@@ -2117,3 +2117,79 @@ Baseline 918 passed; now 1025.
   `instance.json`) and add `operator_actor_id` to `soloctl.toml`.
 - Not in v1 (spec §8): a ledger reader/query CLI, a SQLite index,
   `ledger.error` repair, moving old `events.jsonl` history.
+
+---
+
+# `lib list | search | show` — browsing (COMPILER_PLAN §4, 2026-11-30)
+
+The operator chose this as the next step after the ledger, while the
+real-export test and the real-tool check wait on an export path and on
+installing shellcheck and pwsh. Spec: `docs/soloctl-browse.md`. Baseline
+1025 passed; now 1077: the 50 in `tests/test_browse.py` plus 2 cases the
+existing `test_only_the_edge_imports_the_port_and_store` picks up for the
+new modules (both pass: neither imports the port or store directly).
+The first commit message on this branch says 1077 -> 1127; that was a
+miscount (the 1077 already included the new file).
+
+## What was added
+
+- **`soloctl/library/query.py`** (pure, contract-free): `Filters`,
+  `check_filters`, `check_terms`, `matches`, `select` over
+  `soloctl.index/1` entries.
+- **`soloctl/browse.py`** (edge): `list_artifacts`, `search_artifacts`,
+  `show_artifact`. Reads only, through `catalog.render_index`,
+  `catalog.render_manifest` and `approval.artifact_status`.
+- **`library/headers.header_items`**: every header field as display text,
+  for `show`.
+- **`InvalidFilterError`** (a `LibraryError`, exit 1).
+- **CLI**: `soloctl lib list|search|show`, each with `--json`.
+- **`tests/test_browse.py`** (50 tests).
+
+## Decisions made where the docs were silent
+
+- **Built in memory, not read from `index.json`.** A stale file would
+  answer for a library that has changed (e.g. list a revoked script as
+  approved). The index spec already warns against a half-fresh index.
+  Libraries are local and small, so a build per call is cheap.
+- **Scope = the index's scope** (drafts + approved). `show` covers revoked
+  and superseded, because `lib status` already can.
+- **`--state approved`** is shorthand for both approved labels.
+- **A filter that can never match is refused**, not answered with an
+  empty list, so a typo doesn't read as "nothing there". A valid filter
+  with no hits exits 0 (exit 1 is "refused" in this CLI, so grep's
+  no-match convention would be ambiguous).
+- **Search is metadata only**, per-field substring, AND across terms, no
+  ranking (COMPILER_PLAN §6: no FTS).
+- **`show`'s `execution`** comes from an in-memory manifest build, so it
+  agrees with `manifest.json` by construction. The cost: a library whose
+  manifest can't be built can't `show` an approved script (fail closed).
+- **No ledger line**: ledger spec §3 already names `list` and `show` as
+  read-only.
+
+## What was verified, not just asserted
+
+- Mutation check of `query.py`, `browse.py` and `header_items` (27
+  mutants plus a no-op control): every filter branch, the `approved`
+  shorthand, AND vs OR, per-field vs joined matching, case-folding of
+  terms and of fields, blank-term and blank-risk refusal, name
+  validation, result aliasing, `total`, stale tag/member exclusion, the
+  draft label, front-matter list display, header end detection. One
+  mutant survives and is **equivalent**: computing `execution` for
+  revoked/superseded too gives `None` anyway (they aren't in the
+  manifest); the folder check only skips a needless manifest build.
+- The records are never written and nothing else is: a byte-for-byte tree
+  snapshot of the library is unchanged after list, search and show, run
+  with no actor ID.
+- `list` ignores a planted, wrong `index.json` and doesn't rewrite it.
+- Driven by hand in a scratch library: compile → tag → verify → approve →
+  confirm → collection → revoke, with list/search/show at each step, and
+  the ledger line count unchanged by the reads.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- Each call rebuilds the index (and, for `show` of an approved script, the
+  manifest). Fine for a local library; a large one would want the SQLite
+  index the ledger spec defers.
+- `list`/`search` don't cover revoked or superseded artifacts.
+
