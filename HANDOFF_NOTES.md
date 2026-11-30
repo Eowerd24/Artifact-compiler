@@ -1898,3 +1898,45 @@ rebuilds the manifest. Baseline 890 passed; now 918.
   in WP5b.
 - **The index isn't rebuilt** (explicit-only, as in WP5c). Run
   `soloctl reindex`.
+
+---
+
+# Locked decision: the ledger (roadmap step 23) (operator, 2026-11-30)
+
+The operator approved the ledger design, specified in
+`docs/soloctl-ledger-v1.md`. It closes the last open roadmap decision, and
+two older ones with it: WP4's compile-event decision and WP5a's
+verification-history question. Not implemented yet.
+
+- **A1, the legacy envelope:** adopt `LEDGER_SCHEMA.md` v1, rebuilt from
+  its reference writer (the prototype `Ledger` in `soloctl-0.1.0.tar.gz`,
+  shared with nodepanel), in `library/ledger/YYYY-MM.jsonl`. The frozen
+  `events.jsonl` `transcript.import` line keeps being written
+  byte-for-byte. One deliberate difference from the prototype: write
+  failures raise instead of being swallowed.
+- **B, actor (breaking):** every event-writing command requires
+  `operator_actor_id`; dry runs and read-only commands don't.
+  `build_event`'s fallback that makes up an `act_` is removed.
+- **C, subjects:** real records where they exist; for draft-level commands,
+  operation placeholders (`artifact_compile_operation`, …), extending the
+  transcript-import precedent.
+- **D, granularity:** one legacy line plus one `ucc.event` per command run
+  that changes something or is refused. Port mutations keep their own
+  events and gain the legacy line, which **fixes an existing dual-write
+  gap**: approve, confirm, revoke and publish wrote `ucc.event`s with no
+  legacy counterpart.
+- **E, refusals:** a real compile secret refusal is audited (label and
+  location only); gate refusals are `denied`; dry runs and no-ops write
+  nothing.
+- **F, failure:** entries are written after the change; a failed append
+  exits 10 ("change made, audit incomplete").
+- **G, producer instance:** one `instance_id` per library, created by
+  `init` and stored in `library/instance.json`, instead of a new one per
+  event.
+- **Settled with it:** verification history is latest-only, because the
+  ledger records every run.
+
+Pre-existing problems this fixes, found while designing it:
+1. The port's mutation events had no legacy line, so dual-write was broken.
+2. `transcript.import_*` `ucc.event`s used a made-up actor ID, and every
+   event got a made-up producer instance (AGENTS.md §1.2).
