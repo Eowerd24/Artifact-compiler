@@ -632,12 +632,13 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1025 tests across configuration, library initialization, transcript
+1127 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
 the verification engine, approval/revocation through the records, the
 manifest, publication and search index, the v1 ledger and its dual-write,
+browsing (`lib list|search|show`),
 an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.
