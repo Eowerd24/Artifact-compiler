@@ -242,7 +242,7 @@ soloctl verify scripts/largest-tables.sql --timeout 20 --library ./library      
   record and writes no ledger line or event; `lib approve` turns the current
   result into one.
 
-## `soloctl lib approve | confirm | revoke | status`
+## `soloctl lib approve | confirm | revoke | status | reproject`
 
 The S2-1 records under `canonical/artifact-compiler/` decide whether a
 script is approved; the folders follow them. Every record write needs your
@@ -268,6 +268,9 @@ soloctl lib approve scripts/disk-audit-2.sh --supersedes scripts/disk-audit.sh -
 # Revoke: the file moves to revoked/scripts/; the name is never reused.
 soloctl lib revoke scripts/disk-audit-2.sh --reason "unsafe on ext4" --library ./library
 soloctl lib status scripts/disk-audit.sh --library ./library     # read-only, no actor needed
+# After an interrupted command: make the folders match the records again.
+soloctl lib reproject --dry-run --library ./library
+soloctl lib reproject --library ./library
 ```
 
 - **Scripts only.** `prompts/…` and `runbooks/…` are refused with a typed
@@ -310,6 +313,20 @@ soloctl lib status scripts/disk-audit.sh --library ./library     # read-only, no
   `manifest: rebuilt (N listed, M runnable)`). If it can't be rebuilt, the
   change still stands, the stale manifest is removed (no manifest means
   nothing is runnable) and the command exits `8`.
+- **`reproject`** rebuilds `approved/`, `revoked/<kind>/` and
+  `superseded/<kind>/` from the records. It finishes what an interrupted
+  `approve`, `confirm`, `revoke` or supersession left, writing missing
+  projections, fixing review lines and modes, and moving stale copies.
+  - It replaces or removes a file only when it can prove the file is
+    soloctl's own copy of the same revision. That's a projection whose
+    review line names the revision and matches byte for byte, or the
+    leftover verified draft.
+  - Anything else (a hand edit, a file the records don't explain, two
+    approvals for one ref) refuses the whole run, and nothing is written.
+  - Its only record write is withdrawing a revoked or superseded revision's
+    live publication that an interrupted command still owed. That step
+    needs `operator_actor_id`.
+  - `--dry-run` lists the changes. The manifest is rebuilt afterwards.
 - Exit codes: `0` done, `7` (`approve`) verification recorded but not
   passed, `8` done but the manifest couldn't be rebuilt, `1` refused.
 
@@ -476,7 +493,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-890 tests across configuration, library initialization, transcript
+918 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
