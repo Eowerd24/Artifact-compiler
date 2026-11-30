@@ -1,6 +1,9 @@
 # soloctl ledger — roadmap step 23
 
-Status: **defined, not implemented** (operator decision, 2026-11-30).
+Status: **implemented** (operator decision, 2026-11-30; implemented the
+same day: `soloctl/ledger_v1.py`, `soloctl/audit.py`, `soloctl/services.py`,
+`soloctl/library/instance.py`; see HANDOFF_NOTES.md "Roadmap step 23: the
+ledger" for the choices the spec left open).
 
 Every state-changing soloctl command leaves two audit traces (AGENTS.md
 §1, "dual-write"):

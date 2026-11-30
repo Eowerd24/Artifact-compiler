@@ -466,7 +466,7 @@ def test_compile_module_loads_without_ucc_contracts():
 runner = CliRunner()
 
 
-def test_cli_compile_writes_and_reports_accounting(cfg):
+def test_cli_compile_writes_and_reports_accounting(cfg, operator_toml):
     res = runner.invoke(cli.app, ["compile", str(POLYGLOT),
                                   "--library", str(cfg.library_root)])
     assert res.exit_code == 0, res.output
@@ -486,21 +486,21 @@ def test_cli_compile_dry_run(cfg):
     assert _snapshot(cfg.library_root) == before
 
 
-def test_cli_compile_reports_renames(cfg):
+def test_cli_compile_reports_renames(cfg, operator_toml):
     runner.invoke(cli.app, ["compile", str(POLYGLOT), "--library", str(cfg.library_root)])
     res = runner.invoke(cli.app, ["compile", str(POLYGLOT),
                                   "--library", str(cfg.library_root)])
     assert "disk-audit-2.sh  [bash]  (renamed from disk-audit.sh)" in res.output
 
 
-def test_cli_compile_secret_exits_2(cfg, tmp_path):
+def test_cli_compile_secret_exits_2(cfg, tmp_path, operator_toml):
     path = _transcript(tmp_path, ("assistant", _fence("bash", f"T={SECRET}")))
     res = runner.invoke(cli.app, ["compile", str(path), "--library", str(cfg.library_root)])
     assert res.exit_code == 2
     assert "REFUSED" in res.output and "Nothing was written" in res.output
 
 
-def test_cli_compile_error_exits_1(tmp_path):
+def test_cli_compile_error_exits_1(tmp_path, operator_toml):
     res = runner.invoke(cli.app, ["compile", str(POLYGLOT),
                                   "--library", str(tmp_path / "missing")])
     assert res.exit_code == 1

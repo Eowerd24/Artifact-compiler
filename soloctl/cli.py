@@ -10,16 +10,21 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 import typer
 
 from . import __version__
-from .compiler.compile import CompileOutcome, compile_transcript
+from . import services
+from .audit import (
+    EVENTS_JSONL_TRACE, SUBJECT_IMPORT, Auditor, AuditTrace, CommandEvent, open_auditor,
+    raise_if_incomplete, record_unexpected, secret_params,
+)
+from .compiler.compile import CompileOutcome
 from .config import SoloctlConfig, load_config
 from .errors import (
-    IdempotencyConflict, OutcomeUnknown, RecordRefusedError, SecretDetected, SoloctlError,
-    VerificationNotPassedError,
+    AuditIncompleteError, IdempotencyConflict, OutcomeUnknown, RecordRefusedError,
+    SecretDetected, SoloctlError, VerificationNotPassedError,
 )
 from .importers import build_default_registry
 from .importers.base import ConversationSummary
@@ -32,9 +37,8 @@ from .library.repository import InitResult, init_library
 from .transcript.models import Transcript
 from .transcript.render import render_transcript
 from .transcript.storage import SavedTranscript, preview_transcript_destination, save_transcript
-from .ucc_events import emit_event
 from .verification.engine import DEFAULT_TIMEOUT
-from .verification.service import VerifyOutcome, verify_artifact
+from .verification.service import VerifyOutcome
 
 if TYPE_CHECKING:
     from .approval import (
@@ -65,12 +69,15 @@ T = TypeVar("T")
 
 # `soloctl verify` exit codes beyond 0 (passed) and 1 (refused: nothing ran
 # or was recorded). Distinct from import's 2-4 so scripts can tell them apart.
-VERIFY_EXIT = {"passed": 0, "failed": 5, "inconclusive": 6}
+VERIFY_EXIT = services.VERIFY_EXIT
 # WP5c. `lib approve|confirm|revoke`: the change was made but the manifest
 # couldn't be rebuilt (the stale file was removed). `manifest check` and
 # `reindex --check`: the file on disk differs from a fresh build, or is absent.
-EXIT_MANIFEST_NOT_REBUILT = 8
-EXIT_DRIFT = 9
+EXIT_MANIFEST_NOT_REBUILT = services.EXIT_MANIFEST_NOT_REBUILT
+EXIT_DRIFT = services.EXIT_DRIFT
+# Step 23 (docs/soloctl-ledger-v1.md §6): the change was made (or the
+# refusal decided) but an audit trace couldn't be appended.
+EXIT_AUDIT_INCOMPLETE = services.EXIT_AUDIT_INCOMPLETE
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +107,13 @@ def perform_list(config: SoloctlConfig, path: Path, *,
 
 
 def _log_import_event(paths: LibraryPaths, source_path: Path, transcript: Transcript, *,
-                       result: str, detail: str, dry_run: bool) -> None:
+                       result: str, detail: str, dry_run: bool, auditor: Auditor,
+                       saved: Path | None = None,
+                       secret: tuple[str, int] | None = None) -> AuditTrace:
+    """Three traces (docs/soloctl-ledger-v1.md §3): the frozen events.jsonl
+    line, byte-for-byte as before (AGENTS.md: the legacy writer stays as it
+    is); a v1 ledger line; and the unchanged `transcript.import_*` ucc.event.
+    A failed append is reported in the trace, never swallowed."""
     payload = {
         "result": result,
         "detail": detail,
@@ -110,16 +123,33 @@ def _log_import_event(paths: LibraryPaths, source_path: Path, transcript: Transc
         "turns": len(transcript.turns),
         "dry_run": dry_run,
     }
-    append_event(paths.events_file, {
-        "schema": EVENT_SCHEMA_VERSION,
-        "event": "transcript.import",
-        "ts": now_iso(),
-        **payload,
-    })
-    # Dual-write (roadmap §4B "Shared IDs/envelopes"): the legacy ledger
-    # above stays the primary, unchanged read path; this is additive.
+    missing: list[str] = []
+    try:
+        append_event(paths.events_file, {
+            "schema": EVENT_SCHEMA_VERSION,
+            "event": "transcript.import",
+            "ts": now_iso(),
+            **payload,
+        })
+    except OSError as exc:
+        missing.append(f"{EVENTS_JSONL_TRACE} ({paths.events_file}: {exc})")
+    # Dual-write (roadmap §4B "Shared IDs/envelopes"): the events.jsonl line
+    # above stays for compatibility; the v1 ledger is complete on its own.
     event_type = "transcript.import_completed" if result == "ok" else "transcript.import_refused"
-    emit_event(paths.ucc_events_file, event_type=event_type, payload=payload)
+    params: dict[str, Any] = {"adapter": transcript.adapter,
+                              "conversation_id": transcript.conversation_id,
+                              "turns": len(transcript.turns),
+                              "source": str(source_path)}
+    if secret is not None:
+        params.update(secret_params(*secret))
+    target = f"transcript:{saved.as_posix()}" if saved is not None else "library"
+    return auditor.record(
+        action="transcript.import", target=target,
+        status="ok" if result == "ok" else "denied",
+        exit_code=None if result == "ok" else services.EXIT_SECRET,
+        params=params, artifacts=[saved.as_posix()] if saved is not None else [],
+        event=CommandEvent(event_type, SUBJECT_IMPORT, auditor.operation(), payload),
+        missing=missing)
 
 
 def perform_import(config: SoloctlConfig, path: Path, *,
@@ -128,6 +158,9 @@ def perform_import(config: SoloctlConfig, path: Path, *,
                     title: str | None = None,
                     dry_run: bool = False,
                     registry: ImporterRegistry | None = None) -> ImportOutcome:
+    # operator_actor_id and the instance ID, before any work (dry runs are
+    # exempt: they write nothing). docs/soloctl-ledger-v1.md §5.
+    auditor = None if dry_run else open_auditor(config)
     registry = registry or build_default_registry()
     importer = registry.resolve(path, adapter=adapter)
     transcript = importer.parse(path, conversation_id)
@@ -143,14 +176,18 @@ def perform_import(config: SoloctlConfig, path: Path, *,
         # Dry run performs no canonical mutation and appends no canonical audit
         # event (locked Decision 1-of-2 §1.24; SPEC-001 §C.7). The refusal is
         # still surfaced to the caller via SecretDetected below.
-        if not dry_run:
-            _log_import_event(paths, path, transcript, result="refused",
-                              detail=f"secret:{label}", dry_run=dry_run)
         # `line` is an offset into the rendered canonical transcript (front
         # matter shifts it), not the original file — SecretDetected.path
         # says so explicitly rather than implying a false-precision match
         # against the source file's own line numbers.
-        raise SecretDetected(label, line, f"rendered transcript of {path}")
+        refusal = SecretDetected(label, line, f"rendered transcript of {path}")
+        if not dry_run:
+            assert auditor is not None
+            trace = _log_import_event(paths, path, transcript, result="refused",
+                                      detail=f"secret:{label}", dry_run=dry_run,
+                                      auditor=auditor, secret=(label, line))
+            raise_if_incomplete(trace, "transcript.import", refusal=refusal)
+        raise refusal
 
     if dry_run:
         proposed = preview_transcript_destination(paths, transcript)
@@ -159,13 +196,23 @@ def perform_import(config: SoloctlConfig, path: Path, *,
             title=transcript.title, source=transcript.source,
             adapter=transcript.adapter, turn_count=len(transcript.turns))
 
-    saved = save_transcript(paths, transcript)
-    _log_import_event(paths, path, transcript, result="ok",
-                      detail=str(saved.relative_path), dry_run=dry_run)
-    return ImportOutcome(
+    assert auditor is not None
+    try:
+        saved = save_transcript(paths, transcript)
+    except SoloctlError:
+        raise
+    except Exception as exc:
+        record_unexpected(auditor, exc, action="transcript.import", target="library")
+        raise
+    trace = _log_import_event(paths, path, transcript, result="ok",
+                              detail=str(saved.relative_path), dry_run=dry_run,
+                              auditor=auditor, saved=saved.relative_path)
+    outcome = ImportOutcome(
         dry_run=False, written=saved, proposed_destination=None,
         title=transcript.title, source=transcript.source,
         adapter=transcript.adapter, turn_count=len(transcript.turns))
+    raise_if_incomplete(trace, "transcript.import", outcome=outcome)
+    return outcome
 
 
 def _resolve_config(library: Path | None) -> SoloctlConfig:
@@ -381,13 +428,38 @@ def _render_lib_status(outcome: StatusOutcome) -> None:
         print(f"  superseded by {outcome.superseded_by}")
 
 
-def _run_lib_op(fn: Callable[[], T]) -> T:
+def _refusal_written(dry_run: bool, what: str) -> str:
+    """What a secret refusal left behind: nothing on a dry run; on a real
+    run, no {what}, only the refusal's audit (step 23: label and line, never
+    the content)."""
+    if dry_run:
+        return "Nothing was written."
+    return (f"Nothing was written except the audit of this refusal (no {what}; "
+            f"the ledger records the pattern label and line, never the content).")
+
+
+def _audit_incomplete(exc: AuditIncompleteError,
+                      render: Callable[[Any], None] | None = None) -> NoReturn:
+    """Exit 10 (docs/soloctl-ledger-v1.md §6): show what was done (or what
+    was refused), then name the missing audit trace."""
+    if exc.outcome is not None and render is not None:
+        render(exc.outcome)
+    elif exc.refusal is not None:
+        typer.secho(f"REFUSED: {exc.refusal}", fg=typer.colors.RED, err=True)
+    typer.secho(f"AUDIT INCOMPLETE: {exc}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(EXIT_AUDIT_INCOMPLETE)
+
+
+def _run_lib_op(fn: Callable[[], T], render: Callable[[Any], None] | None = None) -> T:
     """Run a `lib` service call. Exit 1 for a refusal (with the typed
     refusal code when the records refused), EXIT_NOT_PASSED when `approve`
-    recorded a failed/pending verification and stopped."""
+    recorded a failed/pending verification and stopped, 10 when an audit
+    trace couldn't be appended."""
     from .approval import EXIT_NOT_PASSED
     try:
         return fn()
+    except AuditIncompleteError as exc:
+        _audit_incomplete(exc, render)
     except VerificationNotPassedError as exc:
         typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(EXIT_NOT_PASSED)
@@ -426,10 +498,13 @@ def _render_member_change(verb: str, change: collections_svc.MemberChange) -> No
         print("  nothing to do")
 
 
-def _run_library_op(fn: Callable[[], T]) -> T:
-    """Run a tag/collection service call; every domain refusal exits 1."""
+def _run_library_op(fn: Callable[[], T], render: Callable[[Any], None] | None = None) -> T:
+    """Run a tag/collection service call; every domain refusal exits 1, a
+    missing audit trace 10."""
     try:
         return fn()
+    except AuditIncompleteError as exc:
+        _audit_incomplete(exc, render)
     except SoloctlError as exc:
         typer.secho(f"ERROR: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -484,10 +559,13 @@ def import_(
         else:
             outcome = perform_import(config, path, adapter=adapter, title=title,
                                      conversation_id=conversation, dry_run=dry_run)
+    except AuditIncompleteError as exc:
+        _audit_incomplete(exc, lambda o: _render_import_result(o) if isinstance(o, dict)
+                          else _render_import(o))
     except SecretDetected as exc:
         typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED, err=True)
-        typer.secho("Nothing was written. Remove the credential from the "
-                    "source and re-run.", err=True)
+        typer.secho(f"{_refusal_written(dry_run, 'transcript')} Remove the "
+                    f"credential from the source and re-run.", err=True)
         raise typer.Exit(2)
     except IdempotencyConflict as exc:
         typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED, err=True)
@@ -519,12 +597,14 @@ def compile_(
     """Compile a canonical transcript into draft artifacts under artifacts/drafts/."""
     config = _resolve_config(library)
     try:
-        outcome = compile_transcript(config, path, dry_run=dry_run,
-                                     include_user=include_user)
+        outcome = services.perform_compile(config, path, dry_run=dry_run,
+                                           include_user=include_user)
+    except AuditIncompleteError as exc:
+        _audit_incomplete(exc, _render_compile)
     except SecretDetected as exc:
         typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED, err=True)
-        typer.secho("Nothing was written. Remove the credential from the "
-                    "transcript and re-run.", err=True)
+        typer.secho(f"{_refusal_written(dry_run, 'draft')} Remove the "
+                    f"credential from the transcript and re-run.", err=True)
         raise typer.Exit(2)
     except SoloctlError as exc:
         typer.secho(f"ERROR: {exc}", fg=typer.colors.RED, err=True)
@@ -543,7 +623,9 @@ def verify(
     under verification/. Exit 0 passed, 5 failed, 6 inconclusive, 1 refused."""
     config = _resolve_config(library)
     try:
-        outcome = verify_artifact(config, artifact, timeout=timeout)
+        outcome = services.perform_verify(config, artifact, timeout=timeout)
+    except AuditIncompleteError as exc:
+        _audit_incomplete(exc, _render_verify)
     except SoloctlError as exc:
         typer.secho(f"ERROR: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -565,9 +647,10 @@ def lib_approve(
     Needs operator_actor_id, a filled-in verify-with line and a current
     passing `soloctl verify`. Exit 0 approved, 7 verification recorded as
     failed/pending and not approved, 1 refused."""
-    from .approval import approve_artifact
     config = _resolve_config(library)
-    outcome = _run_lib_op(lambda: approve_artifact(config, artifact, supersedes=supersedes))
+    outcome = _run_lib_op(lambda: services.perform_approve(config, artifact,
+                                                           supersedes=supersedes),
+                          _render_approve)
     _render_approve(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
@@ -580,9 +663,9 @@ def lib_confirm(
 ) -> None:
     """Record your manual verification of an approved script
     (approved-unverified -> approved-verified)."""
-    from .approval import confirm_artifact
     config = _resolve_config(library)
-    outcome = _run_lib_op(lambda: confirm_artifact(config, artifact, note=note))
+    outcome = _run_lib_op(lambda: services.perform_confirm(config, artifact, note=note),
+                          _render_confirm)
     _render_confirm(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
@@ -595,9 +678,9 @@ def lib_revoke(
 ) -> None:
     """Revoke an approved script through the records; the file moves to
     revoked/scripts/ and its name is never reused."""
-    from .approval import revoke_artifact
     config = _resolve_config(library)
-    outcome = _run_lib_op(lambda: revoke_artifact(config, artifact, reason=reason))
+    outcome = _run_lib_op(lambda: services.perform_revoke(config, artifact, reason=reason),
+                          _render_revoke)
     _render_revoke(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
@@ -612,9 +695,9 @@ def lib_reproject(
     Only replaces or removes soloctl's own copies of the same revision; any
     other file refuses the run with nothing written. Exit 0 done, 8 done but
     the manifest couldn't be rebuilt, 1 refused."""
-    from .approval import reproject_library
     config = _resolve_config(library)
-    outcome = _run_lib_op(lambda: reproject_library(config, dry_run=dry_run))
+    outcome = _run_lib_op(lambda: services.perform_reproject(config, dry_run=dry_run),
+                          _render_reproject)
     _render_reproject(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
@@ -637,9 +720,11 @@ def manifest_build(
 ) -> None:
     """Write library/manifest.json from the S2-1 records (atomic,
     deterministic). Exit 0 written or unchanged, 1 refused (nothing written)."""
-    from .catalog import build_manifest
     config = _resolve_config(library)
-    _render_build("manifest build", _run_lib_op(lambda: build_manifest(config)))
+
+    def render(result: BuildResult) -> None:
+        _render_build("manifest build", result)
+    render(_run_lib_op(lambda: services.perform_manifest_build(config), render))
 
 
 @manifest_app.command("check")
@@ -665,7 +750,7 @@ def reindex(
     """Rebuild library/index.json (soloctl.index/1): drafts and approved
     artifacts for search. Exit 0 done/up to date, 9 (--check) differs or
     missing, 1 refused (nothing written)."""
-    from .catalog import build_index, check_index
+    from .catalog import check_index
     config = _resolve_config(library)
     if check:
         result = _run_lib_op(lambda: check_index(config))
@@ -673,7 +758,10 @@ def reindex(
         if not result.up_to_date:
             raise typer.Exit(EXIT_DRIFT)
         return
-    _render_build("reindex", _run_lib_op(lambda: build_index(config)))
+
+    def render(result: BuildResult) -> None:
+        _render_build("reindex", result)
+    render(_run_lib_op(lambda: services.perform_reindex(config), render))
 
 
 # --------------------------------------------------------------------------- tag
@@ -688,8 +776,11 @@ def tag_add(
 ) -> None:
     """Add tags to a compiled artifact (draft or approved)."""
     config = _resolve_config(library)
-    _render_tag_change("add", _run_library_op(
-        lambda: tags_svc.add_tags(config, artifact, tags)))
+
+    def render(change: tags_svc.TagChange) -> None:
+        _render_tag_change("add", change)
+    render(_run_library_op(
+        lambda: services.perform_tag_change(config, "add", artifact, tags), render))
 
 
 @tag_app.command("remove")
@@ -700,8 +791,11 @@ def tag_remove(
 ) -> None:
     """Remove tags from an artifact (also works once the file is gone)."""
     config = _resolve_config(library)
-    _render_tag_change("remove", _run_library_op(
-        lambda: tags_svc.remove_tags(config, artifact, tags)))
+
+    def render(change: tags_svc.TagChange) -> None:
+        _render_tag_change("remove", change)
+    render(_run_library_op(
+        lambda: services.perform_tag_change(config, "remove", artifact, tags), render))
 
 
 @tag_app.command("list")
@@ -740,10 +834,12 @@ def collection_create(
 ) -> None:
     """Create an empty collection (a no-op if it already exists unchanged)."""
     config = _resolve_config(library)
-    change = _run_library_op(lambda: collections_svc.create_collection(
-        config, name, title=title, description=description))
-    state = "created" if change.created else "already exists"
-    print(f"soloctl collection create — {name}: {state}")
+
+    def render(change: collections_svc.CollectionChange) -> None:
+        state = "created" if change.created else "already exists"
+        print(f"soloctl collection create — {name}: {state}")
+    render(_run_library_op(lambda: services.perform_collection_create(
+        config, name, title=title, description=description), render))
 
 
 @collection_app.command("add")
@@ -754,8 +850,11 @@ def collection_add(
 ) -> None:
     """Append artifacts to a collection."""
     config = _resolve_config(library)
-    _render_member_change("add", _run_library_op(
-        lambda: collections_svc.add_members(config, name, artifacts)))
+
+    def render(change: collections_svc.MemberChange) -> None:
+        _render_member_change("add", change)
+    render(_run_library_op(
+        lambda: services.perform_member_change(config, "add", name, artifacts), render))
 
 
 @collection_app.command("remove")
@@ -766,8 +865,11 @@ def collection_remove(
 ) -> None:
     """Remove members from a collection (also works once a file is gone)."""
     config = _resolve_config(library)
-    _render_member_change("remove", _run_library_op(
-        lambda: collections_svc.remove_members(config, name, artifacts)))
+
+    def render(change: collections_svc.MemberChange) -> None:
+        _render_member_change("remove", change)
+    render(_run_library_op(
+        lambda: services.perform_member_change(config, "remove", name, artifacts), render))
 
 
 @collection_app.command("show")

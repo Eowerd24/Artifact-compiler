@@ -11,6 +11,7 @@ from soloctl.errors import ImporterError, SecretDetected
 from soloctl.importers import build_default_registry
 from soloctl.importers.markdown import MarkdownImporter
 from soloctl.library.repository import init_library
+from conftest import TEST_ACTOR
 
 CANONICAL = """---
 kind: transcript
@@ -38,7 +39,8 @@ echo hi
 
 
 def _config(tmp_path: Path) -> SoloctlConfig:
-    config = SoloctlConfig(library_root=tmp_path / "library")
+    # Step 23: real imports need operator_actor_id (docs/soloctl-ledger-v1.md §5).
+    config = SoloctlConfig(library_root=tmp_path / "library", operator_actor_id=TEST_ACTOR)
     init_library(config)
     return config
 

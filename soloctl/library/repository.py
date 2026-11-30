@@ -7,6 +7,7 @@ from pathlib import Path
 from ..config import SoloctlConfig
 from ..errors import LibraryError
 from .atomic import atomic_write_bytes
+from .instance import ensure_instance
 from .paths import LibraryPaths
 
 
@@ -58,6 +59,11 @@ def init_library(config: SoloctlConfig) -> InitResult:
     if not events_path.exists():
         atomic_write_bytes(events_path, b"")
         created_files.append(events_path)
+    # The library's one producer instance ID (docs/soloctl-ledger-v1.md §2):
+    # created once, here, and reused by every ucc.event; older libraries
+    # gain it on their next init. A corrupt file is refused, not replaced.
+    if ensure_instance(paths):
+        created_files.append(paths.instance_file)
 
     return InitResult(
         library_root=root,

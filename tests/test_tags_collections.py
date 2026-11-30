@@ -451,7 +451,7 @@ def run(cfg: SoloctlConfig, *args: str):
     return runner.invoke(cli.app, [*args, "--library", str(cfg.library_root)])
 
 
-def test_cli_tag_add_list_remove(cfg):
+def test_cli_tag_add_list_remove(cfg, operator_toml):
     res = run(cfg, "tag", "add", f"artifacts/drafts/{SH}", "disk", "linux")
     assert res.exit_code == 0, res.output
     assert "added: disk, linux" in res.output
@@ -473,7 +473,7 @@ def test_cli_tag_refusals_exit_1(cfg):
     assert not lib(cfg).tags_file.exists()
 
 
-def test_cli_collection_flow(cfg):
+def test_cli_collection_flow(cfg, operator_toml):
     res = run(cfg, "collection", "create", "ops", "--title", "Ops kit")
     assert res.exit_code == 0 and "ops: created" in res.output
     assert "already exists" in run(cfg, "collection", "create", "ops").output

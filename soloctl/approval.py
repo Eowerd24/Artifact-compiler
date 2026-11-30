@@ -133,6 +133,9 @@ _APPROVED_LABELS = ("approved-unverified", "approved-verified")
 _VERDICT_TO_STATE = {"passed": "passed", "failed": "failed", "inconclusive": "pending"}
 _REASON_MAX = 4096       # ucc.approval / ucc.verification `reason` maxLength
 _HEADER_SCAN_LINES = 40
+
+# Receives each ucc.event the port emits during a command (ledger step 23).
+EventSink = Callable[[dict[str, Any]], None]
 _FIELD_RX = re.compile(r"^(?P<prefix>#|--) (?P<key>[a-z][a-z-]*):[ \t]*(?P<value>.*?)[ \t]*$")
 _REV = r"rev_[0-9A-HJKMNP-TV-Z]{26}"
 _REVIEW_RX = re.compile(
@@ -571,9 +574,12 @@ def _evidence_automatic(ref: str, result: dict[str, Any], result_rel: str) -> di
 # lib approve
 # ---------------------------------------------------------------------------
 def approve_artifact(config: SoloctlConfig, artifact: str, *,
-                     supersedes: str | None = None) -> ApprovalOutcome:
+                     supersedes: str | None = None,
+                     on_event: EventSink | None = None) -> ApprovalOutcome:
     """Approve one draft script through the S2-1 records and write its
-    approved/ projection. See the module docstring for the order."""
+    approved/ projection. See the module docstring for the order.
+    `on_event` receives each ucc.event the port emits (the edge links them
+    from the command's v1 ledger line)."""
     paths = LibraryPaths(config.library_root)
     ref = parse_artifact_arg(paths, artifact)
     _require_script(ref)
@@ -600,7 +606,7 @@ def approve_artifact(config: SoloctlConfig, artifact: str, *,
     _gate_verify_with(text, draft)
     result = _gate_current_result(paths, ref, stamp, data, text)
 
-    port = SoloctlArtifactPort(paths.root)
+    port = SoloctlArtifactPort(paths.root, on_event=on_event)
     old: tuple[_Binding, _RecordsView] | None = None
     if supersedes is not None:
         old_ref = parse_artifact_arg(paths, supersedes)
@@ -785,7 +791,8 @@ def _rebuild_manifest(config: SoloctlConfig) -> ManifestRebuild:
 # lib confirm (manual verification)
 # ---------------------------------------------------------------------------
 def confirm_artifact(config: SoloctlConfig, artifact: str, *,
-                     note: str | None = None) -> ConfirmOutcome:
+                     note: str | None = None,
+                     on_event: EventSink | None = None) -> ConfirmOutcome:
     """Record the operator's manual verification of an approved script
     (approved-unverified -> approved-verified, roadmap rules 10-13)."""
     paths = LibraryPaths(config.library_root)
@@ -793,7 +800,7 @@ def confirm_artifact(config: SoloctlConfig, artifact: str, *,
     _require_script(ref)
     actor = _require_actor(config)
     _require_library(paths)
-    port = SoloctlArtifactPort(paths.root)
+    port = SoloctlArtifactPort(paths.root, on_event=on_event)
     binding = _bind_approved(port, paths, ref, "confirm")
     view = _records_view(port.records, binding.revision)
     rev = binding.revision["id"]
@@ -843,17 +850,24 @@ def confirm_artifact(config: SoloctlConfig, artifact: str, *,
 # ---------------------------------------------------------------------------
 # lib revoke
 # ---------------------------------------------------------------------------
-def revoke_artifact(config: SoloctlConfig, artifact: str, *, reason: str) -> RevokeOutcome:
+def check_revoke_reason(reason: str) -> None:
+    """A revocation needs a one-line reason (an argument check, made before
+    the actor check and before anything is read)."""
+    if not reason.strip() or "\n" in reason:
+        raise ApprovalStateError("revocation needs a one-line --reason")
+
+
+def revoke_artifact(config: SoloctlConfig, artifact: str, *, reason: str,
+                    on_event: EventSink | None = None) -> RevokeOutcome:
     """Revoke an approved script: a `revoked` ucc.approval (and a withdrawn
     publication, if any), then the file moves to revoked/<kind>/."""
     paths = LibraryPaths(config.library_root)
     ref = parse_artifact_arg(paths, artifact)
     _require_script(ref)
-    if not reason.strip() or "\n" in reason:
-        raise ApprovalStateError("revocation needs a one-line --reason")
+    check_revoke_reason(reason)
     actor = _require_actor(config)
     _require_library(paths)
-    port = SoloctlArtifactPort(paths.root)
+    port = SoloctlArtifactPort(paths.root, on_event=on_event)
     # Revoking is the safe direction, so the records' current label isn't a
     # gate (an odd verification state never blocks a revocation); the file
     # must still be a faithful approved projection.
@@ -1113,7 +1127,8 @@ def _targets(port: SoloctlArtifactPort) -> dict[str, _Target]:
     return targets
 
 
-def reproject_library(config: SoloctlConfig, *, dry_run: bool = False) -> ReprojectOutcome:
+def reproject_library(config: SoloctlConfig, *, dry_run: bool = False,
+                      on_event: EventSink | None = None) -> ReprojectOutcome:
     """Make approved/, revoked/<kind>/ and superseded/<kind>/ say exactly
     what the S2-1 records say (WP5b next step 2). It finishes what an
     interrupted approve, confirm, revoke or supersession left behind.
@@ -1133,7 +1148,7 @@ def reproject_library(config: SoloctlConfig, *, dry_run: bool = False) -> Reproj
     """
     paths = LibraryPaths(config.library_root)
     _require_library(paths)
-    port = SoloctlArtifactPort(paths.root)
+    port = SoloctlArtifactPort(paths.root, on_event=on_event)
     targets = _targets(port)
     root = paths.root.resolve()
 

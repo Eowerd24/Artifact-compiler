@@ -826,7 +826,7 @@ def test_verify_record_path_cannot_escape_the_library(cfg, tmp_path):
 runner = CliRunner()
 
 
-def test_cli_verify_passed_exits_0(cfg):
+def test_cli_verify_passed_exits_0(cfg, operator_toml):
     r = runner.invoke(cli.app, ["verify", "prompts/summarize-audit.md",
                                 "--library", str(cfg.library_root)])
     assert r.exit_code == 0, r.output
@@ -835,14 +835,14 @@ def test_cli_verify_passed_exits_0(cfg):
     assert "manual verification is separate" in r.output
 
 
-def test_cli_verify_inconclusive_exits_6(cfg, bindir):
+def test_cli_verify_inconclusive_exits_6(cfg, bindir, operator_toml):
     r = runner.invoke(cli.app, ["verify", "scripts/disk-audit-powershell.ps1",
                                 "--library", str(cfg.library_root)])
     assert r.exit_code == 6, r.output
     assert "verdict: INCONCLUSIVE" in r.output and "not-run" in r.output
 
 
-def test_cli_verify_failed_exits_5(tmp_path):
+def test_cli_verify_failed_exits_5(tmp_path, operator_toml):
     config = SoloctlConfig(library_root=tmp_path / "library")
     init_library(config)
     compile_transcript(config, _transcript(tmp_path, ("Broken", "sql", "SELECT (1")),

@@ -7,6 +7,7 @@ from soloctl.config import SoloctlConfig
 from soloctl.library.repository import init_library
 from soloctl.library.paths import LibraryPaths
 from soloctl.errors import SecretDetected
+from conftest import TEST_ACTOR
 
 
 def test_secret_dry_run_appends_no_event(tmp_path):
@@ -25,7 +26,8 @@ def test_secret_dry_run_appends_no_event(tmp_path):
 
 
 def test_secret_real_run_still_logs_refusal(tmp_path):
-    cfg = SoloctlConfig(library_root=tmp_path / "library")
+    # Step 23: a real import needs operator_actor_id (docs/soloctl-ledger-v1.md §5).
+    cfg = SoloctlConfig(library_root=tmp_path / "library", operator_actor_id=TEST_ACTOR)
     init_library(cfg)
     events = LibraryPaths(cfg.library_root).events_file
     before = events.read_text(encoding="utf-8") if events.exists() else ""
@@ -37,3 +39,8 @@ def test_secret_real_run_still_logs_refusal(tmp_path):
 
     after = events.read_text(encoding="utf-8") if events.exists() else ""
     assert len(after) > len(before), "a real (non-dry) refusal must still be audited"
+    # ...and, since step 23, in the v1 ledger too (status denied, no content).
+    ledger = list(LibraryPaths(cfg.library_root).ledger_dir.glob("*.jsonl"))
+    assert len(ledger) == 1
+    assert '"status":"denied"' in ledger[0].read_text(encoding="utf-8")
+    assert "a" * 40 not in ledger[0].read_text(encoding="utf-8")

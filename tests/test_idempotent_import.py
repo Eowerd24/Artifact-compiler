@@ -9,6 +9,7 @@ from soloctl.errors import IdempotencyConflict, OutcomeUnknown, SecretDetected
 from soloctl.idempotent_import import perform_import_idempotent
 from soloctl.idempotency_store import IdempotencyStore
 from soloctl.library.repository import init_library
+from conftest import TEST_ACTOR
 from ucc_contracts import validate_document
 
 PLAIN = "# t\n\nuser: hello\n\nassistant: hi\n"
@@ -16,7 +17,8 @@ PLAIN_2 = "# t2\n\nuser: bye\n\nassistant: bye\n"
 
 
 def _config(tmp_path: Path) -> SoloctlConfig:
-    config = SoloctlConfig(library_root=tmp_path / "library")
+    # Step 23: real imports need operator_actor_id (docs/soloctl-ledger-v1.md §5).
+    config = SoloctlConfig(library_root=tmp_path / "library", operator_actor_id=TEST_ACTOR)
     init_library(config)
     return config
 

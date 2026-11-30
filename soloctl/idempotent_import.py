@@ -27,9 +27,10 @@ from ucc_contracts.idempotency import (
     IdempotencyOutcome, evaluate_idempotency, idempotency_conflict_problem,
 )
 
+from .audit import require_actor
 from .cli import ImportOutcome, perform_import
 from .config import SoloctlConfig
-from .errors import IdempotencyConflict, OutcomeUnknown, SecretDetected
+from .errors import AuditIncompleteError, IdempotencyConflict, OutcomeUnknown, SecretDetected
 from .idempotency_store import IdempotencyStore, request_fingerprint
 from .importers.registry import ImporterRegistry
 from .library.paths import LibraryPaths
@@ -69,6 +70,10 @@ def perform_import_idempotent(
         return perform_import(config, path, adapter=adapter, conversation_id=conversation_id,
                               title=title, dry_run=True, registry=registry)
 
+    # The real operator, before the store is touched (docs/soloctl-ledger-v1.md
+    # §5). It is also the request's `requested_by`: the old made-up `act_`
+    # placeholder is gone (AGENTS.md §1.2).
+    actor = require_actor(config)
     paths = LibraryPaths(config.library_root)
     store = IdempotencyStore(paths.idempotency_db)
 
@@ -97,16 +102,15 @@ def perform_import_idempotent(
             request_id=request_id, operation_id=operation_id, correlation_id=correlation_id,
         ))
 
-    # NEW: build + validate the request envelope, run the real op, build +
-    # validate the result envelope, store, return. requested_by is a
-    # documented placeholder (D4) — soloctl has no persistent operator
-    # identity yet.
+    # Build + validate the request envelope, run the real op, build +
+    # validate the result envelope, store, return. requested_by is the
+    # configured operator_actor_id (step 23 replaced the D4 placeholder).
     request_doc = {
         "schema": "ucc.request", "schema_version": 1,
         "request_id": request_id, "operation_id": operation_id, "correlation_id": correlation_id,
         "causation_id": None, "idempotency_key": idempotency_key,
         "request_fingerprint": fingerprint, "requested_at": ucc_now_iso(),
-        "requested_by": new_id("act"), "operation_type": OPERATION_TYPE, "payload": payload,
+        "requested_by": actor, "operation_type": OPERATION_TYPE, "payload": payload,
     }
     validate_document("request", request_doc)
 
@@ -115,14 +119,23 @@ def perform_import_idempotent(
         operation_type=OPERATION_TYPE, created_at=request_doc["requested_at"],
     )
 
+    audit_gap: AuditIncompleteError | None = None
     try:
-        import_outcome = perform_import(
+        perform_import(
             config, path, adapter=adapter, conversation_id=conversation_id,
             title=title, dry_run=False, registry=registry,
         )
     except SecretDetected:
         store.delete(idempotency_key)
         raise
+    except AuditIncompleteError as exc:
+        if exc.outcome is None:
+            # A refusal whose audit failed: nothing was imported.
+            store.delete(idempotency_key)
+            raise
+        # The import happened; only an audit trace is missing (exit 10).
+        # Record the result so a retry replays it instead of re-importing.
+        audit_gap = exc
 
     result_doc = {
         "schema": "ucc.result", "schema_version": 1,
@@ -134,4 +147,7 @@ def perform_import_idempotent(
     }
     validate_document("result", result_doc)
     store.complete(idempotency_key=idempotency_key, result=result_doc)
+    if audit_gap is not None:
+        raise AuditIncompleteError(str(audit_gap), missing=audit_gap.missing,
+                                   outcome=result_doc) from audit_gap
     return result_doc

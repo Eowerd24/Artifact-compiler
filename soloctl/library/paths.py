@@ -26,6 +26,8 @@ UCC_EVENTS_FILE = "artifact-compiler.jsonl"
 IDEMPOTENCY_DB = "idempotency.db"
 MANIFEST_FILE = "manifest.json"
 INDEX_FILE = "index.json"
+INSTANCE_FILE = "instance.json"
+LEDGER_DIR = "ledger"
 
 # Artifact-type subdirectories under every state directory. Emitters land in
 # WP3/4; the directories exist from WP1 so init produces the full layout.
@@ -122,6 +124,17 @@ class LibraryPaths:
         dual-written alongside the legacy events_file during the transition
         (roadmap §4B "Shared IDs/envelopes")."""
         return self.resolve(UCC_EVENTS_DIR, UCC_EVENTS_FILE)
+
+    @property
+    def instance_file(self) -> Path:
+        """`soloctl.instance/1`: this library's one `producer.instance_id`,
+        created once by `init` (docs/soloctl-ledger-v1.md §2)."""
+        return self.resolve(INSTANCE_FILE)
+
+    @property
+    def ledger_dir(self) -> Path:
+        """v1 legacy ledger, `ledger/YYYY-MM.jsonl` (docs/soloctl-ledger-v1.md §1)."""
+        return self.resolve(LEDGER_DIR)
 
     @property
     def idempotency_db(self) -> Path:

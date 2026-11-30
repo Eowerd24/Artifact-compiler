@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ucc_contracts import is_valid_id
 from ucc_contracts.idempotency import IdempotencyOutcome, evaluate_idempotency
@@ -17,7 +17,9 @@ from ucc_contracts.ports import (
 )
 
 from .artifact_store import ArtifactRecordStore, ArtifactStoreRefusal, now_iso
+from .errors import MissingInstanceError
 from .idempotency_store import IdempotencyStore, request_fingerprint
+from .library.instance import load_instance_id
 from .library.paths import LibraryPaths
 from .ucc_events import emit_event
 
@@ -67,6 +69,7 @@ class SoloctlArtifactPort:
         library_root: Path | None = None,
         *,
         canonical_root: Path | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ):
         root = (library_root or (Path.cwd() / "library")).resolve()
         self.paths = LibraryPaths(root)
@@ -74,6 +77,9 @@ class SoloctlArtifactPort:
             "canonical", "artifact-compiler"
         )
         self.records = ArtifactRecordStore(owner_root)
+        # Injected by the edge (soloctl/services.py) to learn which ucc.events
+        # a command's mutations emitted, so its v1 ledger line can link them.
+        self.on_event = on_event
 
     def _read(self, action: Callable[[], dict]) -> PortResult:
         try:
@@ -109,6 +115,14 @@ class SoloctlArtifactPort:
                 RefusalCode.VALIDATION_ERROR,
                 "idempotency_key must be a non-empty string",
             )
+
+        # The event's producer.instance_id is the library's own (created by
+        # `soloctl init`); without it, refuse before mutating anything rather
+        # than invent one (docs/soloctl-ledger-v1.md §2, AGENTS.md §1.2).
+        try:
+            instance_id = load_instance_id(self.paths)
+        except MissingInstanceError as exc:
+            return _refusal(RefusalCode.VALIDATION_ERROR, str(exc))
 
         payload = {name: value for name, value in request.items() if name != "idempotency_key"}
         fingerprint = request_fingerprint(
@@ -146,16 +160,19 @@ class SoloctlArtifactPort:
 
             result = PortResult(ok=True, disposition="completed", value=value)
             actor_id = request["created_by"]
-            emit_event(
+            event = emit_event(
                 self.paths.ucc_events_file,
                 event_type=event_type,
                 payload=event_payload(value),
                 actor_id=actor_id,
+                instance_id=instance_id,
                 subject={"kind": subject_kind, "id": subject_id(value)},
                 operation_id=request.get("operation_id"),
                 request_id=request.get("request_id"),
                 correlation_id=request.get("correlation_id"),
             )
+            if self.on_event is not None:
+                self.on_event(event)
             store.complete(idempotency_key=key, result=_serialize_result(result))
             return result
         finally:
@@ -340,5 +357,7 @@ def build_artifact_port(
     library_root: Path | None = None,
     *,
     canonical_root: Path | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> ArtifactPort:
-    return SoloctlArtifactPort(library_root, canonical_root=canonical_root)
+    return SoloctlArtifactPort(library_root, canonical_root=canonical_root,
+                               on_event=on_event)

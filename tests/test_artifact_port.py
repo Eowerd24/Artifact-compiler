@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 from soloctl.artifact_port import SoloctlArtifactPort, build_artifact_port
+from soloctl.library.instance import ensure_instance
+from soloctl.library.paths import LibraryPaths
 from ucc_contracts import new_id
 from ucc_contracts.ports import (
     ArtifactPort,
@@ -16,6 +18,11 @@ from ucc_contracts.ports import (
 
 
 def _port(tmp_path: Path) -> SoloctlArtifactPort:
+    # Step 23: the port's events carry the library's producer instance ID
+    # from library/instance.json (created by `soloctl init`), and a
+    # mutation refuses without it. These tests use a bare library root, so
+    # they create the instance file the way init does.
+    ensure_instance(LibraryPaths(tmp_path / "library"))
     return SoloctlArtifactPort(tmp_path / "library")
 
 
@@ -69,6 +76,33 @@ def _eligible(port: SoloctlArtifactPort, revision: dict, *,
 def test_adapter_satisfies_artifact_port_protocol(tmp_path: Path):
     port = build_artifact_port(tmp_path / "library")
     assert isinstance(port, ArtifactPort)
+
+
+def test_mutation_without_instance_refuses_before_writing(tmp_path: Path):
+    port = SoloctlArtifactPort(tmp_path / "library")
+    result = _create(port)
+    assert result.ok is False
+    assert result.refusal_code == RefusalCode.VALIDATION_ERROR
+    assert "instance.json" in result.message
+    assert not (tmp_path / "library" / "canonical").exists()
+    assert not (tmp_path / "library" / "events").exists()
+    assert not (tmp_path / "library" / "idempotency.db").exists()
+
+
+def test_port_events_carry_the_library_instance_and_reach_on_event(tmp_path: Path):
+    paths = LibraryPaths(tmp_path / "library")
+    ensure_instance(paths)
+    instance = json.loads(paths.instance_file.read_text())["instance_id"]
+    seen: list[dict] = []
+    port = SoloctlArtifactPort(paths.root, on_event=seen.append)
+    created = _create(port)
+    assert created.ok is True
+    lines = [json.loads(x) for x in paths.ucc_events_file.read_text().splitlines()]
+    assert [e["producer"]["instance_id"] for e in lines] == [instance]
+    assert [e["event_id"] for e in seen] == [lines[0]["event_id"]]
+    # A refused mutation emits nothing, so the callback sees nothing new.
+    assert _create(port).ok is False      # same key, new actor: a conflict
+    assert len(seen) == 1
 
 
 def test_create_approve_publish_and_real_reads(tmp_path: Path):
