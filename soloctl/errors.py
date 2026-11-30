@@ -185,6 +185,13 @@ class LedgerWriteError(LedgerError):
     never swallowed: docs/soloctl-ledger-v1.md §1 and §6."""
 
 
+class LedgerReadError(LedgerError):
+    """`soloctl log` found a ledger line it can't read as a v1 entry (not
+    JSON, not an object, another `v`, or a required field missing or of
+    the wrong type). Refused with the file and line, never skipped: an
+    audit view that silently drops lines would misreport the history."""
+
+
 class AuditIncompleteError(SoloctlError):
     """Exit 10 (docs/soloctl-ledger-v1.md §6): the command ran (a change was
     made, or a refusal was decided) but at least one audit trace couldn't be

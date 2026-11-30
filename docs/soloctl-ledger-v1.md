@@ -182,7 +182,9 @@ alternatives were making up actor IDs (forbidden) or skipping the
 
 - A SQLite index over the ledger. The prototype calls it a separate,
   rebuildable index.
-- A ledger reader or query CLI, and `ledger.error` repair tooling.
+- A ledger reader or query CLI, and `ledger.error` repair tooling. (A
+  read-only reader, `soloctl log`, was added afterwards:
+  [soloctl-log.md](soloctl-log.md). Repair tooling is still out.)
 - Any change to `ucc-contracts`, and anything on the `ucc-stage3-base`
   line.
 - Moving the old `events.jsonl` history into `ledger/`. Old lines stay
