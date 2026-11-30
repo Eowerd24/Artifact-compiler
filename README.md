@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing, log)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -60,8 +60,12 @@ Browsing adds: `soloctl lib list|search|show`
 library as it is now. See
 [`soloctl lib list | search | show`](#soloctl-lib-list--search--show).
 
-Still **not** implemented: a ledger reader or SQLite index, full-text
-search, or a rich review workflow.
+`soloctl log` ([docs/soloctl-log.md](docs/soloctl-log.md)) reads the v1
+ledger: filter by action, artifact, target, status and date. See
+[The ledger](#the-ledger-roadmap-step-23).
+
+Still **not** implemented: a SQLite index over the ledger, ledger repair
+tooling, full-text search, or a rich review workflow.
 
 ## Installation
 
@@ -498,6 +502,22 @@ traces, written after the change once the outcome is known:
 - **Breaking:** `operator_actor_id` is required for every audited command;
   without it the command refuses before doing anything (exit `1`).
 
+### Reading it: `soloctl log`
+
+Read-only, no actor needed ([docs/soloctl-log.md](docs/soloctl-log.md)):
+
+```bash
+soloctl log --library ./library                                   # last 50 entries
+soloctl log --artifact scripts/disk-audit.sh --details --library ./library
+soloctl log --action lib.tag --since 2026-11-01 --until 2026-11-30 --library ./library
+soloctl log --status denied --json --limit 0 --library ./library
+```
+
+Entries come out in the order they were appended (files by month). A line
+that isn't a v1 entry, e.g. a torn write, is refused with its
+`file:line`, never skipped. Filters that can't match exit 1; no hits
+exits 0.
+
 ## Canonical transcript format
 
 ```markdown
@@ -632,13 +652,13 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1077 tests across configuration, library initialization, transcript
+1117 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
 the verification engine, approval/revocation through the records, the
 manifest, publication and search index, the v1 ledger and its dual-write,
-browsing (`lib list|search|show`),
+browsing (`lib list|search|show`), the ledger reader (`soloctl log`),
 an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

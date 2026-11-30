@@ -2193,3 +2193,68 @@ miscount (the 1077 already included the new file).
   index the ledger spec defers.
 - `list`/`search` don't cover revoked or superseded artifacts.
 
+---
+
+# `soloctl log` — the v1 ledger reader (2026-11-30)
+
+The operator asked for this with the other "things I can do without you"
+(after browsing). Spec: `docs/soloctl-log.md`. Baseline 1077 passed; now
+1117: 39 in `tests/test_log.py`, plus 1 case the existing
+`test_only_the_edge_imports_the_port_and_store` picks up for the new
+module.
+
+## What was added
+
+- **`soloctl/ledger_log.py`** (contract-free): `read_ledger`,
+  `parse_line`, `entry_refs`, `entry_matches`, `parse_bound`,
+  `check_filters`, `read_log`.
+- **`LedgerReadError`** (a `LedgerError`): a line that isn't a v1 entry.
+- **CLI**: `soloctl log` with `--action`, `--artifact`, `--target`,
+  `--status`, `--since`, `--until`, `--limit`, `--details` and `--json`.
+- `docs/soloctl-ledger-v1.md` §8 now points at the reader. The writer and
+  format are unchanged.
+
+## Decisions made where the docs were silent
+
+- **Append order, not timestamp order.** The file is the history, and
+  re-sorting would hide clock jumps.
+- **A bad line refuses the whole read** (`file:line` in the message), the
+  same as a corrupt registry. The writer appends a whole line with one
+  `write()`, so a bad line is a real anomaly, not noise.
+- **`--action` is exact or a dotted prefix**, so `lib.tag` covers both tag
+  actions without `lib.ta` matching anything.
+- **`--artifact` also matches the `artifacts` list**, so an artifact's
+  history includes the compile that created it. Compile lists library
+  paths, which are normalized to refs.
+- **A date bound uses the entry's own local date** (what the text output
+  shows). A timestamp bound must carry an offset and compares instants. A
+  naive timestamp is refused as ambiguous.
+- **Default `--limit 50`**, most recent, with the total match count shown.
+
+## Noticed, not changed
+
+- `lib.compile`'s `target` is `transcript:<absolute path of the source
+  file>`. Ledger spec §1 says `transcript:<library-relative path>`. A
+  compile source can be outside the library, so it can't always be
+  library-relative. Either the spec or the writer should say which; this
+  PR doesn't touch the writer.
+
+## What was verified, not just asserted
+
+- Mutation check of `ledger_log.py`: 32 of 32 caught, plus a passing no-op
+  control. Covered: action exact/prefix, each filter, both refs sources,
+  path normalization, inclusive bounds (instant and day, both ends), the
+  local-date rule, limit direction and the match count, append order, file
+  order and the file-name filter, skipping bad or blank lines, each line
+  validation, and each filter refusal.
+- Reading writes nothing: a byte-for-byte library snapshot is unchanged
+  after `read_log` run without an actor, over entries written by real
+  compile, tag and collection commands.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- Reads every ledger file on each call (no SQLite index; spec §8 still
+  defers it). `--since`/`--until` don't skip whole months by file name.
+- No follow (`tail -f`) mode.
+

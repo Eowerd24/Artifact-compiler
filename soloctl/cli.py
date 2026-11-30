@@ -871,6 +871,66 @@ def manifest_check(
         raise typer.Exit(EXIT_DRIFT)
 
 
+def _render_log(result: Any, *, details: bool) -> None:
+    shown, matched = len(result.entries), result.matched
+    more = f" (the last {shown} of {matched} matching)" if shown < matched else ""
+    print(f"soloctl log — {matched} entr{'y' if matched == 1 else 'ies'}{more}")
+    if not result.entries:
+        print("  (no matching entries)")
+        return
+    width = max(len(e.entry["action"]) for e in result.entries)
+    for item in result.entries:
+        e = item.entry
+        when = f"{e['ts'][:10]} {e['ts'][11:19]}"
+        code = f"  exit {e['exit']}" if "exit" in e else ""
+        print(f"  {when}  {e['status']:<7}  {e['action']:<{width}}  {e['target']}{code}")
+        if e.get("note"):
+            print(f"      note: {e['note']}")
+        if details:
+            import json
+            for key in ("params", "links", "artifacts"):
+                if e.get(key):
+                    print(f"      {key}: {json.dumps(e[key], ensure_ascii=False, sort_keys=True)}")
+            print(f"      id: {e['id']}  actor: {e['actor']}  ({item.file}:{item.line})")
+
+
+@app.command("log")
+def log(
+    action: str = typer.Option(None, "--action",
+                               help="An action, or a dotted prefix (lib.tag matches "
+                                    "lib.tag.add and lib.tag.remove)"),
+    artifact: str = typer.Option(None, "--artifact",
+                                 help="scripts/foo.sh: entries that name this artifact"),
+    target: str = typer.Option(None, "--target",
+                               help="An exact target, e.g. collection:kit or library"),
+    status: str = typer.Option(None, "--status", help="ok, fail, denied, error or partial"),
+    since: str = typer.Option(None, "--since",
+                              help="YYYY-MM-DD, or an ISO timestamp with an offset"),
+    until: str = typer.Option(None, "--until",
+                              help="YYYY-MM-DD, or an ISO timestamp with an offset"),
+    limit: int = typer.Option(50, "--limit", help="Show the most recent N (0 = all)"),
+    details: bool = typer.Option(False, "--details",
+                                 help="Also print params, links, artifacts and ids"),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON instead of text"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Show the v1 ledger, oldest first (read-only; no actor needed)."""
+    from .ledger_log import LogFilters, parse_bound, read_log
+    config = _resolve_config(library)
+
+    def run() -> Any:
+        filters = LogFilters(
+            action=action, target=target, status=status,
+            since=parse_bound("since", since) if since is not None else None,
+            until=parse_bound("until", until) if until is not None else None)
+        return read_log(config, filters, limit=limit, artifact_arg=artifact)
+    result = _run_lib_op(run)
+    if as_json:
+        _print_json(result.as_dict())
+    else:
+        _render_log(result, details=details)
+
+
 @app.command("reindex")
 def reindex(
     check: bool = typer.Option(False, "--check",
