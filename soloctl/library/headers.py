@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from ..emitters.base import PLACEHOLDER
 
-__all__ = ["HeaderFields", "parse_header"]
+__all__ = ["HeaderFields", "parse_header", "header_items"]
 
 _HEADER_SCAN_LINES = 40
 _COMMENT_RX = re.compile(r"^(?:#|--) (?P<key>[a-z][a-z-]*):[ \t]*(?P<value>.*?)[ \t]*$")
@@ -87,3 +87,20 @@ def parse_header(text: str) -> HeaderFields:
         compiled=fields.get("compiled") or None,
         description=_description(fields.get("description")),
         risk_flags=flags)
+
+
+def _display(value: object) -> str:
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value) or "none"
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def header_items(text: str) -> tuple[tuple[str, str], ...]:
+    """Every header field as (key, display text), in header order, for
+    `lib show`. Front-matter values are decoded (a list becomes
+    "a, b", or "none" when empty); a key that appears twice keeps its
+    first value, as in `parse_header`."""
+    lines = text.split("\n")[:_HEADER_SCAN_LINES]
+    if lines and lines[0] == "---":
+        return tuple((k, _display(v)) for k, v in _front_matter_fields(lines).items())
+    return tuple(_script_fields(lines).items())

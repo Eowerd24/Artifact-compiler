@@ -713,6 +713,136 @@ def lib_status(
     _render_lib_status(_run_lib_op(lambda: artifact_status(config, artifact)))
 
 
+# ------------------------------------------------------------ lib list|search|show
+_KIND_OPT = typer.Option(None, "--kind", help="scripts, prompts or runbooks")
+_LANGUAGE_OPT = typer.Option(None, "--language",
+                             help="bash, markdown, powershell, python or sql")
+_STATE_OPT = typer.Option(None, "--state", help="draft, approved (either approved "
+                          "label), approved-unverified or approved-verified")
+_TAG_OPT = typer.Option(None, "--tag", help="Only artifacts with this tag")
+_COLLECTION_OPT = typer.Option(None, "--collection",
+                               help="Only members of this collection")
+_RISK_OPT = typer.Option(None, "--risk", help="Only artifacts with this risk flag")
+_JSON_OPT = typer.Option(False, "--json", help="Print JSON instead of text")
+
+
+def _print_json(doc: Any) -> None:
+    import json
+    print(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def _render_entries(command: str, result: Any, *, descriptions: bool) -> None:
+    n = len(result.entries)
+    print(f"soloctl {command} — {n} of {result.total} artifact"
+          f"{'s' if result.total != 1 else ''}")
+    if not result.entries:
+        print("  (no matches)")
+        return
+    width = max(len(e["ref"]) for e in result.entries)
+    for e in result.entries:
+        extra = []
+        if e["tags"]:
+            extra.append(f"tags: {', '.join(e['tags'])}")
+        if e["risk_flags"]:
+            extra.append(f"risk: {', '.join(e['risk_flags'])}")
+        tail = f"  {'; '.join(extra)}" if extra else ""
+        print(f"  {e['ref']:<{width}}  {e['state']:<19}  {e['language']:<10}{tail}".rstrip())
+        if descriptions and e["description"]:
+            print(f"      {e['description']}")
+
+
+def _render_show(outcome: Any) -> None:
+    print(f"{outcome.ref}: {outcome.state}")
+    print(f"  path:         {outcome.path}")
+    print(f"  language:     {outcome.language or '(unknown)'}")
+    print(f"  tags:         {', '.join(outcome.tags) or '(none)'}")
+    print(f"  collections:  {', '.join(outcome.collections) or '(none)'}")
+    if outcome.records is not None:
+        r = outcome.records
+        scope = f", {r['verification_scope']}" if r["verification_scope"] else ""
+        print(f"  artifact:     {r['artifact_id']}")
+        print(f"  revision:     {r['revision_id']}")
+        print(f"  approval:     {r['approval_state']}")
+        print(f"  verification: {r['verification_state']}{scope}")
+        if r["superseded_by"]:
+            print(f"  superseded by {r['superseded_by']}")
+    else:
+        print("  records:      none (a draft is not an S2-1 record)")
+    if outcome.execution is not None:
+        x = outcome.execution
+        if x["runnable"]:
+            print("  runnable:     yes")
+        else:
+            print(f"  runnable:     no — {', '.join(x['not_runnable_reasons'])}")
+        pub = x["publication"]
+        print(f"  publication:  {pub['id'] + ' (' + pub['channel'] + ')' if pub else '(none)'}")
+    if outcome.header:
+        print("  header:")
+        width = max(len(k) for k, _ in outcome.header) + 1
+        for key, value in outcome.header:
+            print(f"    {key + ':':<{width}} {value}")
+
+
+@lib_app.command("list")
+def lib_list(
+    kind: str = _KIND_OPT, language: str = _LANGUAGE_OPT, state: str = _STATE_OPT,
+    tag: str = _TAG_OPT, collection: str = _COLLECTION_OPT, risk: str = _RISK_OPT,
+    as_json: bool = _JSON_OPT,
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """List drafts and approved artifacts, optionally filtered (read-only;
+    built from the library as it is now, not from index.json)."""
+    from .browse import list_artifacts
+    from .library.query import Filters
+    config = _resolve_config(library)
+    filters = Filters(kind, language, state, tag, collection, risk)
+    result = _run_lib_op(lambda: list_artifacts(config, filters))
+    if as_json:
+        _print_json(result.as_dict())
+    else:
+        _render_entries("lib list", result, descriptions=False)
+
+
+@lib_app.command("search")
+def lib_search(
+    terms: list[str] = typer.Argument(..., help="Words that must all match "
+                                      "(ref, description, tags, collections, risk "
+                                      "flags, language, kind or state)"),
+    kind: str = _KIND_OPT, language: str = _LANGUAGE_OPT, state: str = _STATE_OPT,
+    tag: str = _TAG_OPT, collection: str = _COLLECTION_OPT, risk: str = _RISK_OPT,
+    as_json: bool = _JSON_OPT,
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Find drafts and approved artifacts by their metadata (read-only;
+    case-insensitive; not full-text: grep the library for that)."""
+    from .browse import search_artifacts
+    from .library.query import Filters
+    config = _resolve_config(library)
+    filters = Filters(kind, language, state, tag, collection, risk)
+    result = _run_lib_op(lambda: search_artifacts(config, terms, filters))
+    if as_json:
+        _print_json(result.as_dict())
+    else:
+        _render_entries("lib search", result, descriptions=True)
+
+
+@lib_app.command("show")
+def lib_show(
+    artifact: str = typer.Argument(..., help="scripts/foo.sh, or a path in the library"),
+    as_json: bool = _JSON_OPT,
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Show one artifact in any state: header, tags, collections, the S2-1
+    records and whether the manifest lets it run (read-only)."""
+    from .browse import show_artifact
+    config = _resolve_config(library)
+    outcome = _run_lib_op(lambda: show_artifact(config, artifact))
+    if as_json:
+        _print_json(outcome.as_dict())
+    else:
+        _render_show(outcome)
+
+
 # ---------------------------------------------------------------------- manifest
 @manifest_app.command("build")
 def manifest_build(
