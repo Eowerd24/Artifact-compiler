@@ -37,7 +37,9 @@ from .verification.engine import DEFAULT_TIMEOUT
 from .verification.service import VerifyOutcome, verify_artifact
 
 if TYPE_CHECKING:
-    from .approval import ApprovalOutcome, ConfirmOutcome, RevokeOutcome, StatusOutcome
+    from .approval import (
+        ApprovalOutcome, ConfirmOutcome, ReprojectOutcome, RevokeOutcome, StatusOutcome,
+    )
     from .catalog import BuildResult, CheckResult, ManifestRebuild
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
@@ -308,6 +310,17 @@ def _render_revoke(outcome: RevokeOutcome) -> None:
     if outcome.withdrawn_publication_id:
         print(f"  withdrawn:    publication {outcome.withdrawn_publication_id}")
     print(f"  projection:   {outcome.relative_projection}")
+    _render_manifest_rebuild(outcome.manifest)
+
+
+def _render_reproject(outcome: ReprojectOutcome) -> None:
+    note = " (dry run: nothing written)" if outcome.dry_run else ""
+    print(f"soloctl lib reproject — {outcome.revisions} revision(s) with a projection, "
+          f"{len(outcome.steps)} change(s){note}")
+    for step in outcome.steps:
+        print(f"  {step.action:<8} {step.target}  ({step.ref}, {step.revision_id}: {step.detail})")
+    if not outcome.steps:
+        print("  the folders already match the records")
     _render_manifest_rebuild(outcome.manifest)
 
 
@@ -586,6 +599,23 @@ def lib_revoke(
     config = _resolve_config(library)
     outcome = _run_lib_op(lambda: revoke_artifact(config, artifact, reason=reason))
     _render_revoke(outcome)
+    _exit_if_not_rebuilt(outcome.manifest)
+
+
+@lib_app.command("reproject")
+def lib_reproject(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the changes, write nothing"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Rebuild approved/, revoked/ and superseded/ from the S2-1 records,
+    finishing what an interrupted approve/confirm/revoke/supersede left.
+    Only replaces or removes soloctl's own copies of the same revision; any
+    other file refuses the run with nothing written. Exit 0 done, 8 done but
+    the manifest couldn't be rebuilt, 1 refused."""
+    from .approval import reproject_library
+    config = _resolve_config(library)
+    outcome = _run_lib_op(lambda: reproject_library(config, dry_run=dry_run))
+    _render_reproject(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
 

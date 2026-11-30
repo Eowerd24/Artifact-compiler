@@ -1770,3 +1770,131 @@ as written and doesn't revisit its decisions. Baseline 831 passed; now 890.
 4. Upstream questions, unchanged from WP5b: a port method for verification
    records, a manual-verification field, and per-entry `executable`.
 5. Confirm real `shellcheck` and `pwsh` behavior on a machine that has them.
+
+---
+
+# `lib reproject` — rebuild the projection folders from the records (WP5b next step 2)
+
+Built on `claude/artifact-compiler-wp5c-manifest` at `a5aee81` (PR #15, not
+merged when this started), because it reuses WP5c's record view and
+rebuilds the manifest. Baseline 890 passed; now 918.
+
+## What was added
+
+- **`soloctl lib reproject [--dry-run]`** (`approval.reproject_library`).
+  Every revision with an approval has exactly one projection:
+  - the folder its label implies (`approved/`, `revoked/<kind>/` or
+    `superseded/<kind>/`);
+  - its content with that label's review line;
+  - the mode `lib approve` gives it (execute for approved Bash/Python, none
+    for anything retired).
+
+  Reproject writes missing projections, rewrites stale review lines, fixes
+  modes, and removes stale copies elsewhere. Then it rebuilds the manifest.
+  Exit codes: `0` done, `8` done but the manifest couldn't be rebuilt, `1`
+  refused.
+- **The windows it closes**, each tested by interrupting the real command
+  part-way:
+  - approve before the projection was written;
+  - approve after the projection but before the draft was removed;
+  - confirm before the review line was rewritten;
+  - revoke before the withdrawal and the move;
+  - supersession before the withdrawal, and between its two moves (WP5b's
+    "no command moves it yet" window);
+  - a deleted projection;
+  - wrong modes.
+- **Refactor (no behavior change):** WP5c's `approved_revisions` and
+  reproject share `_revisions()` and `_revision_ref()`.
+- `lib status`'s mismatch message now also suggests `soloctl lib reproject`.
+- **Tests:** `tests/test_reproject.py` (28).
+
+## Decisions made where the docs were silent
+
+1. **It only replaces what it can prove is soloctl's.** A file may be
+   replaced or removed only when it's a copy of the same revision:
+   - a projection whose review line names that revision and equals its
+     content under the label the line claims; or
+   - in `drafts/`, the verified draft bytes, which are the revision content.
+
+   Anything else refuses the whole run before any write, and the message
+   says to move the file away by hand. That covers:
+   - a hand edit;
+   - a copy naming another revision;
+   - a draft that differs from the revision;
+   - a symlink or non-file;
+   - a file in `approved/`, `revoked/` or `superseded/` that the records
+     don't explain;
+   - two approvals for one ref.
+
+   There's no `--force`: the records are the authority, but an operator's
+   file is never destroyed silently.
+2. **Revisions it skips and refuses.**
+   - Revisions without any approval (from a refused `approve`) have no
+     projection and are skipped. Their draft stays a draft.
+   - A revision with an approval whose content isn't one `scripts/<file>`
+     refuses the run, even when it's revoked. This is stricter than the
+     manifest, which only refuses approved ones. Fail closed: soloctl can't
+     tell where such a file would go.
+3. **One record write: an owed withdrawal.** An interrupted revoke or
+   supersession can leave a retired revision with a live `execution`
+   publication. The port already refuses execution (no active approval),
+   but once reproject moved the file, `lib revoke` would no longer accept
+   the artifact, and the publication would be stranded.
+   - So reproject finishes the withdrawal through
+     `ArtifactPort.withdraw_publication` (via `_withdraw`), with the same
+     key the interrupted command used. The reason comes from the records:
+     the revocation's own `reason`, or `superseded by <rev>`.
+   - This needs `operator_actor_id`. It's checked before any write, and a
+     dry run needs none.
+   - Nothing else writes records.
+4. **Mode with nothing to inherit.**
+   - When no file is left (the projection was deleted and the draft is
+     gone), the base mode is `0o600`, what compile's atomic write gives a
+     draft. Approved Bash/Python get `0o700`, the same as `lib approve`.
+   - Otherwise the first existing copy's bits are the base, as `_move`
+     does.
+5. **Order.** Withdrawals, then writes (atomic; `exist_ok=False` for new
+   files), then mode fixes, then removals. A crash in between leaves
+   duplicates that are all provable copies, and the next run removes them.
+   The manifest is rebuilt on every real run, even with no changes.
+
+## What was verified, not just asserted
+
+- **Focused tests:** each crash window above via the real commands, the
+  consistent-library no-op, idempotency, every refusal (each checked to
+  leave the whole library byte- and mode-identical), the actor requirement
+  only for withdrawals, a dry run identical to the real run and writing
+  nothing, no record writes besides a withdrawal, the manifest rebuilt and
+  clean, and the CLI (dry run, `0`, `1`, `8`).
+- **Mutation-checked: 25/25 caught, and a no-op control passes** (918
+  passed), with the WP5c harness (scratch copies with their own git repo).
+  - The first run had one survivor: dropping the revision-ID check in the
+    copy test. The test used another revision's content, so the byte check
+    alone refused it. The test now uses this revision's bytes with a review
+    line naming another revision, and the re-run caught 25/25.
+  - The mutations cover:
+    - the copy rules: any draft, revision ID, bytes;
+    - never-approved revisions projected; a duplicate ref accepted;
+    - the execute bit, label to folder;
+    - withdrawals: skipped, not for supersession, and both reasons;
+    - the actor; a dry run that writes;
+    - unexplained files; non-copies replaced;
+    - removals, mode fixes, a rewrite over an existing file, the write
+      mode;
+    - symlinks; the manifest rebuild; the default mode; the mode check;
+    - CLI exit `8` and `--dry-run`.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- **No `--force`.** A hand-edited projection has to be moved away by hand
+  before reproject will run.
+- **No lock across the scan and the writes.** It's single-operator, like
+  the other `lib` commands.
+- **Owed record writes.** It doesn't re-record a verification or approval
+  an interrupted command still owed (for example approve crashing between
+  the verification and the approval). Those revisions have no approval, so
+  reproject leaves them alone. Re-running `lib approve` finishes them, as
+  in WP5b.
+- **The index isn't rebuilt** (explicit-only, as in WP5c). Run
+  `soloctl reindex`.

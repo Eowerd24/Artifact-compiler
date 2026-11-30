@@ -63,6 +63,7 @@ on any difference, so a hand-edited or copied file never acts as authority.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,7 +89,7 @@ from .library.manifest import (
     RUNNABLE_LANGUAGES, PublicationInfo, RecordedArtifact, RecordInfo, language_of,
 )
 from .library.paths import (
-    APPROVED, ARTIFACT_KINDS, REVOKED, SUPERSEDED, LibraryPaths,
+    APPROVED, ARTIFACT_KINDS, ARTIFACT_STATES, DRAFTS, REVOKED, SUPERSEDED, LibraryPaths,
 )
 from .library.refs import (
     REF_RX, load_json_doc, locate, locate_retired, parse_artifact_arg,
@@ -104,7 +105,7 @@ __all__ = [
     "ApprovalOutcome", "ConfirmOutcome", "RevokeOutcome", "StatusOutcome",
     "approve_artifact", "confirm_artifact", "revoke_artifact", "artifact_status",
     "review_value", "render_projection", "approved_revisions", "publishes_to_execution",
-    "EXECUTION_CHANNEL",
+    "EXECUTION_CHANNEL", "ReprojectStep", "ReprojectOutcome", "reproject_library",
 ]
 
 # The one ucc.publication channel the vendored contract allows.
@@ -904,7 +905,8 @@ def artifact_status(config: SoloctlConfig, artifact: str) -> StatusOutcome:
         raise ProjectionMismatchError(
             f"{path} says {binding.claimed} but the records say "
             f"{view.label or 'not approved'}; the records are the authority "
-            f"(an interrupted command can leave this; re-run it)")
+            f"(an interrupted command can leave this; re-run it, or run "
+            f"`soloctl lib reproject`)")
     return StatusOutcome(
         ref=ref, folder=folder, label=view.label,
         artifact_id=binding.artifact["id"], revision_id=binding.revision["id"],
@@ -919,6 +921,37 @@ def artifact_status(config: SoloctlConfig, artifact: str) -> StatusOutcome:
 # ---------------------------------------------------------------------------
 # The record view the manifest and index are built from (WP5c)
 # ---------------------------------------------------------------------------
+def _revisions(port: SoloctlArtifactPort) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """(id, revision, content manifest) for every stored revision, in id
+    order, each hash-checked by the port. `_store` turns a record failing
+    schema validation into a typed refusal."""
+    store = port.records
+    rev_files = sorted(store.revisions.glob("rev_*/revision.json")) if (
+        store.revisions.is_dir()) else []
+    found = []
+    for rev_file in rev_files:
+        rev_id = rev_file.parent.name
+        value = _port_value(_store(f"reading revision {rev_id}",
+                                   lambda: port.get_revision({"revision_id": rev_id})),
+                            f"reading revision {rev_id}")
+        found.append((rev_id, value["revision"], value["manifest"]))
+    return found
+
+
+def _revision_ref(rev_id: str, manifest: dict[str, Any], state: str, where: str) -> str:
+    """The revision's one content path, which `lib approve` makes the ref
+    (`scripts/<filename>`); anything else can't be placed in the library."""
+    entries = [entry["path"] for entry in manifest["entries"]]
+    ref = entries[0] if len(entries) == 1 else ""
+    if (not REF_RX.match(ref) or ref.split("/")[0] != APPROVABLE_KIND
+            or language_of(ref) is None):
+        raise RecordStateError(
+            f"revision {rev_id} {state} but its content is {entries}, not "
+            f"one {APPROVABLE_KIND}/<filename> script; soloctl can't place it "
+            f"{where}. Inspect canonical/artifact-compiler/ by hand.")
+    return ref
+
+
 def approved_revisions(config: SoloctlConfig) -> tuple[RecordedArtifact, ...]:
     """Every currently approved revision (approved-unverified or
     approved-verified), read from the S2-1 records only, as plain data for
@@ -937,27 +970,12 @@ def approved_revisions(config: SoloctlConfig) -> tuple[RecordedArtifact, ...]:
     port = SoloctlArtifactPort(paths.root)
     store = port.records
     listed: dict[str, RecordedArtifact] = {}
-    rev_files = sorted(store.revisions.glob("rev_*/revision.json")) if (
-        store.revisions.is_dir()) else []
-    for rev_file in rev_files:
-        rev_id = rev_file.parent.name
-        # _store turns a record failing schema validation into a typed refusal.
-        value = _port_value(_store(f"reading revision {rev_id}",
-                                   lambda: port.get_revision({"revision_id": rev_id})),
-                            f"reading revision {rev_id}")
-        revision, manifest = value["revision"], value["manifest"]
+    for rev_id, revision, manifest in _revisions(port):
         view = _records_view(store, revision)
         if view.label not in _APPROVED_LABELS:
             continue
         assert view.approval is not None and view.verification is not None
-        entries = [entry["path"] for entry in manifest["entries"]]
-        ref = entries[0] if len(entries) == 1 else ""
-        if (not REF_RX.match(ref) or ref.split("/")[0] != APPROVABLE_KIND
-                or language_of(ref) is None):
-            raise RecordStateError(
-                f"revision {rev_id} is approved but its content is {entries}, not "
-                f"one {APPROVABLE_KIND}/<filename> script; soloctl can't place it "
-                f"in the manifest. Inspect canonical/artifact-compiler/ by hand.")
+        ref = _revision_ref(rev_id, manifest, "is approved", "in the manifest")
         if ref in listed:
             raise RecordStateError(
                 f"revisions {listed[ref].revision_id} and {rev_id} are both "
@@ -1005,3 +1023,205 @@ def approved_revisions(config: SoloctlConfig) -> tuple[RecordedArtifact, ...]:
                     f"interrupted command, or a file put there by hand). Check "
                     f"it with `soloctl lib status`. Nothing was written.")
     return tuple(listed[ref] for ref in sorted(listed))
+
+
+# ---------------------------------------------------------------------------
+# lib reproject: rebuild approved/, revoked/ and superseded/ from the records
+# ---------------------------------------------------------------------------
+_FOLDER_OF_LABEL: dict[str, str] = {
+    "approved-unverified": APPROVED, "approved-verified": APPROVED,
+    "revoked": REVOKED, "superseded": SUPERSEDED,
+}
+# With no file left to inherit from: what compile's atomic write gives a
+# draft (mkstemp's 0o600), so `approve` would have produced the same mode.
+_DEFAULT_MODE = 0o600
+
+
+@dataclass(frozen=True)
+class ReprojectStep:
+    """One change `lib reproject` makes (or, with --dry-run, would make)."""
+    action: Literal["withdraw", "write", "rewrite", "chmod", "remove"]
+    ref: str
+    revision_id: str
+    target: str               # library-relative path, or the publication ID
+    detail: str
+
+
+@dataclass(frozen=True)
+class ReprojectOutcome:
+    dry_run: bool
+    revisions: int            # revisions with an approval, i.e. with a projection
+    steps: tuple[ReprojectStep, ...]
+    manifest: ManifestRebuild | None = None
+
+
+@dataclass(frozen=True)
+class _Target:
+    ref: str
+    revision_id: str
+    label: Label
+    successor: str | None
+    approval: dict[str, Any]
+    content: bytes
+    data: bytes
+    folder: str
+    executable: bool
+
+
+def _is_copy_of(target: _Target, folder: str, data: bytes) -> bool:
+    """Whether `data` is provably soloctl's own copy of this revision: the
+    verified draft itself (in drafts/), or a projection whose review line
+    names this revision and that matches it byte for byte under the label
+    it claims. Only such files may be replaced or removed."""
+    if folder == DRAFTS:
+        return data == target.content
+    try:
+        claimed, revision_id, successor = _parse_review(data.decode("utf-8"), "file")
+        expected = render_projection(
+            target.content, review_value(claimed, revision_id, successor=successor))
+    except (UnicodeDecodeError, ProjectionMismatchError, ValueError):
+        return False
+    return revision_id == target.revision_id and data == expected
+
+
+def _targets(port: SoloctlArtifactPort) -> dict[str, _Target]:
+    store = port.records
+    targets: dict[str, _Target] = {}
+    for rev_id, revision, manifest in _revisions(port):
+        view = _records_view(store, revision)
+        if view.label is None:
+            continue        # never approved (a refused `approve`): its draft stays a draft
+        assert view.approval is not None
+        ref = _revision_ref(rev_id, manifest, f"is {view.label}", "in the library")
+        if ref in targets:
+            raise RecordStateError(
+                f"revisions {targets[ref].revision_id} and {rev_id} both have an "
+                f"approval for {ref}; a name is never approved twice, so soloctl "
+                f"can't tell which one the folders should show. Inspect "
+                f"canonical/artifact-compiler/ by hand. Nothing was written.")
+        content = _store("reading revision content", lambda: store.read_content(rev_id, ref))
+        data = render_projection(
+            content, review_value(view.label, rev_id, successor=view.successor),
+            where=f"revision {rev_id}")
+        folder = _FOLDER_OF_LABEL[view.label]
+        executable = False
+        if folder == APPROVED:
+            emitter, candidate = candidate_for(ref, content.decode("utf-8"))
+            executable = emitter.executable(candidate)
+        targets[ref] = _Target(ref, rev_id, view.label, view.successor, view.approval,
+                               content, data, folder, executable)
+    return targets
+
+
+def reproject_library(config: SoloctlConfig, *, dry_run: bool = False) -> ReprojectOutcome:
+    """Make approved/, revoked/<kind>/ and superseded/<kind>/ say exactly
+    what the S2-1 records say (WP5b next step 2). It finishes what an
+    interrupted approve, confirm, revoke or supersession left behind.
+
+    Every revision with an approval has one projection: the folder its label
+    implies, the revision content with that label's review line, and the
+    mode `lib approve` would give it. Files are replaced or removed only
+    when they're provably soloctl's own copy of that same revision (a stale
+    projection, or the leftover verified draft). Anything else refuses the
+    whole run before anything is written: a hand-edited file, a file the
+    records don't explain, or two approvals for one ref.
+
+    The only record write is the one an interrupted revoke or supersession
+    still owed: a retired revision's live `execution` publication is
+    withdrawn through the port, with the same key and reason. That needs
+    operator_actor_id; nothing else does. The manifest is rebuilt afterwards.
+    """
+    paths = LibraryPaths(config.library_root)
+    _require_library(paths)
+    port = SoloctlArtifactPort(paths.root)
+    targets = _targets(port)
+    root = paths.root.resolve()
+
+    withdrawals: list[tuple[_Target, str, str]] = []     # target, publication id, reason
+    writes: list[tuple[ReprojectStep, Path, bytes, int, bool]] = []
+    chmods: list[tuple[ReprojectStep, Path, int]] = []
+    removals: list[tuple[ReprojectStep, Path]] = []
+    for ref, t in sorted(targets.items()):
+        kind, name = ref.split("/")
+        dest = paths.kind_dir(t.folder, kind) / name
+        rel = dest.relative_to(root).as_posix()
+        if t.folder != APPROVED:
+            publication = _store("reading publications", lambda: port.records.publication_for(
+                t.revision_id, EXECUTION_CHANNEL))
+            if publication is not None and publication["publication_state"] == "published":
+                reason = (f"superseded by {t.successor}" if t.label == "superseded"
+                          else str(t.approval.get("reason") or "revoked"))
+                withdrawals.append((t, str(publication["id"]), reason))
+        base_mode: int | None = None
+        dest_ok = False
+        for folder in ARTIFACT_STATES:
+            path = paths.kind_dir(folder, kind) / name
+            if not path.exists() and not path.is_symlink():
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ProjectionMismatchError(
+                    f"{path} isn't a regular file, so it can't be {ref}'s projection; "
+                    f"move it away by hand. Nothing was written.")
+            data = path.read_bytes()
+            mode = path.stat().st_mode & 0o777
+            base_mode = mode if base_mode is None else base_mode
+            if path == dest and data == t.data:
+                dest_ok = True
+                want = _mode(mode, executable=t.executable)
+                if want != mode:
+                    chmods.append((ReprojectStep("chmod", ref, t.revision_id, rel,
+                                                 f"mode {mode:o} -> {want:o}"), path, want))
+                continue
+            if not _is_copy_of(t, folder, data):
+                raise ProjectionMismatchError(
+                    f"{path} isn't soloctl's copy of revision {t.revision_id} ({t.label}), "
+                    f"so `lib reproject` won't replace or remove it: it was edited or "
+                    f"put there by hand. Move it away, then run reproject again. "
+                    f"Nothing was written.")
+            if path == dest:
+                dest_ok = True
+                writes.append((ReprojectStep("rewrite", ref, t.revision_id, rel,
+                                             f"review line for {t.label}"),
+                               path, t.data, _mode(mode, executable=t.executable), True))
+            else:
+                what = "the verified draft" if folder == DRAFTS else "a stale projection"
+                removals.append((ReprojectStep(
+                    "remove", ref, t.revision_id, path.relative_to(root).as_posix(),
+                    f"{what}; the records say {t.label}"), path))
+        if not dest_ok:
+            mode = _mode(base_mode if base_mode is not None else _DEFAULT_MODE,
+                         executable=t.executable)
+            writes.append((ReprojectStep("write", ref, t.revision_id, rel,
+                                         f"{t.label}, mode {mode:o}"),
+                           dest, t.data, mode, False))
+
+    for folder in (APPROVED, REVOKED, SUPERSEDED):
+        for kind in ARTIFACT_KINDS:
+            directory = paths.kind_dir(folder, kind)
+            for item in sorted(directory.iterdir()) if directory.is_dir() else []:
+                if item.name.startswith("."):
+                    continue        # an atomic-write temp file, never a projection
+                if f"{kind}/{item.name}" not in targets:
+                    raise ProjectionMismatchError(
+                        f"{item} is in {folder}/ but no revision in the records has an "
+                        f"approval for that ref; the records can't explain it. Move it "
+                        f"away by hand. Nothing was written.")
+
+    steps = tuple(
+        [ReprojectStep("withdraw", t.ref, t.revision_id, pub, f"{t.label}: {reason}")
+         for t, pub, reason in withdrawals]
+        + [w[0] for w in writes] + [c[0] for c in chmods] + [r[0] for r in removals])
+    if dry_run:
+        return ReprojectOutcome(True, len(targets), steps)
+
+    if withdrawals:
+        actor = _require_actor(config)
+        for t, _, reason in withdrawals:
+            _withdraw(port, actor, t.revision_id, _reason(reason))
+    for _, path, data, mode, overwrite in writes:
+        atomic_write_bytes(path, data, exist_ok=overwrite, mode=mode)
+    for _, path, mode in chmods:
+        os.chmod(path, mode)
+    for _, path in removals:
+        path.unlink()
+    return ReprojectOutcome(False, len(targets), steps, manifest=_rebuild_manifest(config))
