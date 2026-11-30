@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing, log)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing, log, publish)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -280,7 +280,7 @@ soloctl verify scripts/largest-tables.sql --timeout 20 --library ./library      
   event, so the history lives in the ledger while the result file keeps the
   latest run. It needs `operator_actor_id`.
 
-## `soloctl lib approve | confirm | revoke | status | reproject`
+## `soloctl lib approve | confirm | publish | revoke | status | reproject`
 
 The S2-1 records under `canonical/artifact-compiler/` decide whether a
 script is approved; the folders follow them. Every record write needs your
@@ -312,6 +312,9 @@ soloctl lib status scripts/disk-audit.sh --library ./library     # read-only, no
 # After an interrupted command: make the folders match the records again.
 soloctl lib reproject --dry-run --library ./library
 soloctl lib reproject --library ./library
+# After setting manual_verification_required = false: publish what that allows.
+soloctl lib publish --all --dry-run --library ./library
+soloctl lib publish --all --library ./library
 ```
 
 - **Scripts only.** `prompts/…` and `runbooks/…` are refused with a typed
@@ -349,6 +352,15 @@ soloctl lib reproject --library ./library
   `manual_verification_required = false` in `soloctl.toml`, `approve`
   publishes instead. SQL is never published. `revoke` and supersession
   withdraw a live publication.
+- **`publish`** (docs/soloctl-publish.md) publishes approved runnable
+  scripts that the current setting makes eligible but that were never
+  published: after `manual_verification_required` changes from true to
+  false, scripts approved earlier stay `not-published` until then. Name
+  one script (refused, exit `1`, if it can't be published, with what to do
+  instead) or give `--all` (reports each script as published, already
+  published or skipped with a reason). `--dry-run` writes nothing. There is
+  no `unpublish`: the record store never re-publishes a withdrawn
+  revision, so `revoke` is how a script stops running.
 - **Manifest (WP5c)**: after every successful `approve`, `confirm` and
   `revoke`, `library/manifest.json` is rebuilt (the output says
   `manifest: rebuilt (N listed, M runnable)`). If it can't be rebuilt, the
@@ -372,12 +384,12 @@ soloctl lib reproject --library ./library
   passed, `8` done but the manifest couldn't be rebuilt, `1` refused,
   `10` done but an audit trace is missing.
 - **Ledger (step 23)**: each command appends one `lib.approve|confirm|
-  revoke|reproject` line whose `links` name the records and the port's
-  own `ucc.event`s (`event_ids`); approve, confirm and revoke add no event
-  of their own, `reproject` adds `artifact.projections_rebuilt`. A gate
-  refusal (exit `1` or `7`) is a `denied` line; a confirm that changes
-  nothing, a reproject with nothing to do and `reproject --dry-run` write
-  nothing.
+  publish|revoke|reproject` line whose `links` name the records and the
+  port's own `ucc.event`s (`event_ids`); approve, confirm, publish and
+  revoke add no event of their own, `reproject` adds
+  `artifact.projections_rebuilt`. A gate refusal (exit `1` or `7`) is a
+  `denied` line; a confirm that changes nothing, a publish or reproject
+  with nothing to do, and any `--dry-run` write nothing.
 
 ## `soloctl lib list | search | show`
 
@@ -477,7 +489,7 @@ traces, written after the change once the outcome is known:
 | `verify` | `lib.verify` | `artifact.draft_verified` |
 | `tag add` / `remove` | `lib.tag.add` / `.remove` | `artifact.tags_changed` |
 | `collection create` / `add` / `remove` | `lib.collection.*` | `artifact.collection_changed` |
-| `lib approve` / `confirm` / `revoke` | `lib.approve` / `.confirm` / `.revoke` | the port's own events, linked as `links.event_ids` |
+| `lib approve` / `confirm` / `publish` / `revoke` | `lib.approve` / `.confirm` / `.publish` / `.revoke` | the port's own events, linked as `links.event_ids` |
 | `lib reproject` | `lib.reproject` | `artifact.projections_rebuilt` (+ the port's, for an owed withdrawal) |
 | `manifest build` | `lib.manifest.build` | `artifact.manifest_built` |
 | `reindex` | `lib.reindex` | `artifact.index_built` |
@@ -652,13 +664,14 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1117 tests across configuration, library initialization, transcript
+1156 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
 the emitters and emitter registry, compilation, tags and collections,
 the verification engine, approval/revocation through the records, the
-manifest, publication and search index, the v1 ledger and its dual-write,
+manifest, publication (including `lib publish`) and search index, the v1
+ledger and its dual-write,
 browsing (`lib list|search|show`), the ledger reader (`soloctl log`),
 an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

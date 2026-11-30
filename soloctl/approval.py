@@ -34,6 +34,14 @@ collections and `soloctl verify` stay contract-free.
       approve_revision(revoked) + withdraw_publication if published; the file
       moves to revoked/<kind>/<name>
 
+    soloctl lib publish <approved> | --all [--dry-run]
+      publish_revision(execution) for approved runnable scripts the current
+      policy says are published but aren't (docs/soloctl-publish.md: after
+      manual_verification_required changes from true to false, scripts
+      approved before the change were never published). Records only; no
+      projection changes. There is deliberately no `lib unpublish`: the
+      store never re-publishes a withdrawn revision, and `revoke` stops one.
+
   WP5c (docs/soloctl-manifest-v1.md): with manual_verification_required =
   false, `lib approve` publishes a runnable language instead of `confirm`.
   Runnable languages are bash, python and powershell; SQL is never
@@ -65,7 +73,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
 
@@ -106,6 +114,8 @@ __all__ = [
     "approve_artifact", "confirm_artifact", "revoke_artifact", "artifact_status",
     "review_value", "render_projection", "approved_revisions", "publishes_to_execution",
     "EXECUTION_CHANNEL", "ReprojectStep", "ReprojectOutcome", "reproject_library",
+    "PUBLISH_SKIP_REASONS", "PublishItem", "PublishOutcome", "publish_artifacts",
+    "skip_hint",
 ]
 
 # The one ucc.publication channel the vendored contract allows.
@@ -845,6 +855,131 @@ def confirm_artifact(config: SoloctlConfig, artifact: str, *,
                           label="approved-verified", projection=binding.path,
                           recorded=recorded, reprojected=reprojected,
                           publication_id=publication_id, manifest=_rebuild_manifest(config))
+
+
+# ---------------------------------------------------------------------------
+# lib publish (docs/soloctl-publish.md)
+# ---------------------------------------------------------------------------
+# Why an approved script isn't published by `lib publish`, as stable codes
+# (the first two are also manifest `not_runnable_reasons` codes).
+PUBLISH_SKIP_REASONS = ("language-not-runnable", "manual-verification-required",
+                        "projection-mismatch", "publication-withdrawn")
+_SKIP_HINTS = {
+    "language-not-runnable": "SQL is never published to execution "
+                             "(docs/soloctl-manifest-v1.md)",
+    "manual-verification-required": "manual_verification_required = true and it is "
+                                    "approved-unverified; `soloctl lib confirm` it "
+                                    "instead (confirm publishes it)",
+    "projection-mismatch": "its approved/ file doesn't match the records; run "
+                           "`soloctl lib reproject` first",
+    "publication-withdrawn": "its execution publication was withdrawn, and the record "
+                             "store never publishes a withdrawn revision again; "
+                             "revoke it and approve a fresh compile instead",
+}
+
+PublishAction = Literal["publish", "already-published", "skip"]
+
+
+@dataclass(frozen=True)
+class PublishItem:
+    ref: str
+    revision_id: str
+    label: Label
+    action: PublishAction
+    # The live publication: the existing one (already-published) or the one
+    # just made (publish). None for a skip, and for `publish` in a dry run.
+    publication_id: str | None
+    reason: str | None                      # a PUBLISH_SKIP_REASONS code for a skip
+
+
+@dataclass(frozen=True)
+class PublishOutcome:
+    items: tuple[PublishItem, ...]
+    dry_run: bool
+    manifest: ManifestRebuild | None = None   # rebuilt only after a publication
+
+    @property
+    def published(self) -> tuple[PublishItem, ...]:
+        return tuple(i for i in self.items if i.action == "publish")
+
+
+def _publish_plan(config: SoloctlConfig, store: ArtifactRecordStore, ref: str,
+                  revision_id: str, label: Label, *, matches: bool) -> PublishItem:
+    """What `lib publish` does with one approved revision. Read-only."""
+    def skip(reason: str) -> PublishItem:
+        return PublishItem(ref, revision_id, label, "skip", None, reason)
+    if not publishes_to_execution(ref):
+        return skip("language-not-runnable")
+    if config.manual_verification_required and label != "approved-verified":
+        return skip("manual-verification-required")
+    publication = _store("reading publications",
+                         lambda: store.publication_for(revision_id, EXECUTION_CHANNEL))
+    if publication is not None:
+        if publication["publication_state"] == "published":
+            return PublishItem(ref, revision_id, label, "already-published",
+                               str(publication["id"]), None)
+        return skip("publication-withdrawn")
+    if not matches:
+        return skip("projection-mismatch")
+    return PublishItem(ref, revision_id, label, "publish", None, None)
+
+
+def publish_artifacts(config: SoloctlConfig, artifact: str | None, *,
+                      dry_run: bool = False,
+                      on_event: EventSink | None = None) -> PublishOutcome:
+    """Publish approved runnable scripts that the current policy makes
+    eligible but that have no execution publication: one named artifact, or
+    every approved revision when `artifact` is None (`--all`).
+
+    A named artifact that can't be published is refused (ApprovalStateError,
+    nothing written); `--all` reports those as skips instead. Everything is
+    planned (read-only) before the first publication. A dry run writes
+    nothing and needs no actor ID. The manifest is rebuilt only when
+    something was published."""
+    paths = LibraryPaths(config.library_root)
+    ref = None if artifact is None else parse_artifact_arg(paths, artifact)
+    if ref is not None:
+        _require_script(ref)
+    actor = None if dry_run else _require_actor(config)
+    _require_library(paths)
+    port = SoloctlArtifactPort(paths.root, on_event=on_event)
+
+    if ref is not None:
+        binding = _bind_approved(port, paths, ref, "publish")
+        view = _records_view(port.records, binding.revision)
+        if view.label not in _APPROVED_LABELS:
+            raise ApprovalStateError(
+                f"{ref}: the records say {view.label or 'not approved'}, so there is "
+                f"nothing to publish (the file in approved/ is stale; `soloctl lib "
+                f"reproject` rebuilds it from the records)")
+        # _bind checked the file's bytes against the label it claims; the
+        # records may say otherwise after an interrupted confirm.
+        item = _publish_plan(config, port.records, ref, binding.revision["id"],
+                             view.label, matches=binding.claimed == view.label)
+        if item.action == "skip":
+            assert item.reason is not None
+            raise ApprovalStateError(
+                f"{ref} can't be published: {_SKIP_HINTS[item.reason]}. Nothing "
+                f"was written.")
+        plan = [item]
+    else:
+        plan = [_publish_plan(config, port.records, rec.ref, rec.revision_id, rec.label,
+                              matches=rec.disk_sha256 == rec.file_sha256)
+                for rec in approved_revisions(config)]
+
+    if dry_run or not any(i.action == "publish" for i in plan):
+        return PublishOutcome(tuple(plan), dry_run)
+    assert actor is not None
+    done = tuple(
+        replace(i, publication_id=_publish(port, actor, i.revision_id))
+        if i.action == "publish" else i
+        for i in plan)
+    return PublishOutcome(done, False, manifest=_rebuild_manifest(config))
+
+
+def skip_hint(reason: str) -> str:
+    """The operator-facing explanation of a PUBLISH_SKIP_REASONS code."""
+    return _SKIP_HINTS[reason]
 
 
 # ---------------------------------------------------------------------------

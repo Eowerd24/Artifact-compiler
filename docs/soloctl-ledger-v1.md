@@ -110,6 +110,7 @@ counterpart too.
 | `lib approve` (incl. `--supersedes`) | `lib.approve` | none extra: the port's events cover it |
 | `lib confirm` | `lib.confirm` | none extra (port events, incl. publish) |
 | `lib revoke` | `lib.revoke` | none extra (port events) |
+| `lib publish` | `lib.publish` | none extra (port events; added 2026-11-30, [soloctl-publish.md](soloctl-publish.md)) |
 | `lib reproject` | `lib.reproject` | `artifact.projections_rebuilt` (plus the port's event for any owed withdrawal) |
 | `manifest build` | `lib.manifest.build` | `artifact.manifest_built` |
 | `reindex` | `lib.reindex` | `artifact.index_built` |
@@ -148,7 +149,7 @@ Every command that writes events needs `operator_actor_id` in
 `soloctl.toml`:
 - `import`, `compile` and `verify`;
 - `tag add|remove` and `collection create|add|remove`;
-- `lib *`, `manifest build` and `reindex`.
+- `lib *` (including `lib publish`), `manifest build` and `reindex`.
 
 Without it the command refuses before doing anything
 (`MissingOperatorActorError`, exit 1), with a message pointing at the key.
