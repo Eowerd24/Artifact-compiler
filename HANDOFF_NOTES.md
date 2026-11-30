@@ -2125,7 +2125,11 @@ Baseline 918 passed; now 1025.
 The operator chose this as the next step after the ledger, while the
 real-export test and the real-tool check wait on an export path and on
 installing shellcheck and pwsh. Spec: `docs/soloctl-browse.md`. Baseline
-1077 passed; now 1127.
+1025 passed; now 1077: the 50 in `tests/test_browse.py` plus 2 cases the
+existing `test_only_the_edge_imports_the_port_and_store` picks up for the
+new modules (both pass: neither imports the port or store directly).
+The first commit message on this branch says 1077 -> 1127; that was a
+miscount (the 1077 already included the new file).
 
 ## What was added
 
