@@ -2,17 +2,30 @@
 
 Malformed configuration is never silently ignored: every failure mode raises
 ConfigError naming the file and the offending key.
+
+Which soloctl.toml (docs/soloctl-live.md), first match wins:
+  1. $SOLOCTL_CONFIG, if set: that file, which must exist;
+  2. ./soloctl.toml in the current directory (a project-local override);
+  3. the user config, $XDG_CONFIG_HOME/soloctl/soloctl.toml (default
+     ~/.config/soloctl/soloctl.toml);
+  4. none: defaults (library ./library, no operator actor).
+A relative `library_root` is relative to the directory holding the file.
 """
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .errors import ConfigError
 
 CONFIG_FILENAME = "soloctl.toml"
+CONFIG_ENV = "SOLOCTL_CONFIG"
+
+ConfigOrigin = Literal["explicit", "env", "cwd", "user", "defaults"]
 
 # Future emitter/validator names — the config seam exists now so later work
 # packages can enable/disable them without touching this module again.
@@ -60,23 +73,63 @@ def default_config(base_dir: Path | None = None) -> SoloctlConfig:
     return SoloctlConfig(library_root=(base / "library").resolve())
 
 
-def load_config(path: Path | None = None, *,
-                 base_dir: Path | None = None) -> SoloctlConfig:
-    """Load configuration from soloctl.toml. If no file exists at the
-    resolved path, returns defaults rather than failing — a fresh checkout
-    with no soloctl.toml is a valid starting state."""
+def user_config_path() -> Path:
+    """$XDG_CONFIG_HOME/soloctl/soloctl.toml, or ~/.config/soloctl/soloctl.toml."""
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base).expanduser() / "soloctl" / CONFIG_FILENAME
+
+
+def find_config(base_dir: Path | None = None) -> tuple[Path | None, ConfigOrigin]:
+    """Which soloctl.toml applies (module docstring order), and why. A set
+    but missing $SOLOCTL_CONFIG is refused rather than silently ignored."""
+    env = os.environ.get(CONFIG_ENV)
+    if env:
+        path = Path(env).expanduser()
+        if not path.is_file():
+            raise ConfigError(
+                f"${CONFIG_ENV} is set to {env!r}, but there is no file there. "
+                f"Point it at a soloctl.toml, or unset it.")
+        return path.resolve(), "env"
+    local = (base_dir or Path.cwd()).resolve() / CONFIG_FILENAME
+    if local.exists():
+        return local, "cwd"
+    user = user_config_path()
+    if user.exists():
+        return user, "user"
+    return None, "defaults"
+
+
+def load_config_with_origin(path: Path | None = None, *, base_dir: Path | None = None,
+                            ) -> tuple[SoloctlConfig, Path | None, ConfigOrigin]:
+    """`load_config`, plus the file it read (None for defaults) and how that
+    file was found (`soloctl doctor` reports both)."""
     base = (base_dir or Path.cwd()).resolve()
-    cfg_path = path if path is not None else (base / CONFIG_FILENAME)
+    if path is not None:
+        if not path.exists():
+            return default_config(base), None, "defaults"
+        return _read(path, base), path, "explicit"
+    found, origin = find_config(base)
+    if found is None:
+        return default_config(base), None, "defaults"
+    return _read(found, found.parent), found, origin
 
-    if not cfg_path.exists():
-        return default_config(base)
 
+def load_config(path: Path | None = None, *,
+                base_dir: Path | None = None) -> SoloctlConfig:
+    """Load configuration. With `path`, that file (defaults if it doesn't
+    exist); otherwise the first soloctl.toml in the module docstring's
+    order, or defaults if there is none. A fresh checkout with no
+    soloctl.toml anywhere is a valid starting state."""
+    return load_config_with_origin(path, base_dir=base_dir)[0]
+
+
+def _read(cfg_path: Path, base: Path) -> SoloctlConfig:
     try:
         raw_text = cfg_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(
             f"cannot read configuration file {cfg_path}: {exc}. "
-            f"Check the file exists and is readable, or remove --config to use defaults."
+            f"Check the file exists and is readable."
         ) from exc
 
     try:

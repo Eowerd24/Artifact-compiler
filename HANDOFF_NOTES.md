@@ -2386,3 +2386,67 @@ moves `main` off the v0.3.0 pin and outside the S2-1 scope note).
   command or ledger action yet.
 - Nothing from these lines was re-audited beyond its tests and the checks
   above.
+
+# Live readiness: config lookup, `soloctl doctor`, v0.2.0 (2026-12-04)
+
+The operator asked to "arm and prepare the artifact compiler for live
+operations" and chose: reuse `~/soloctl-library`, approval is enough
+(`manual_verification_required = false`), a pinned v0.2.0 release, and
+they add `operator_actor_id` themselves. Spec: `docs/soloctl-live.md`.
+Baseline 1165 passed; now 1201: 27 in `tests/test_doctor.py`, 8 new in
+`tests/test_config.py`, and 1 boundary case for the new module.
+
+## What was added
+
+- **Config lookup** (`soloctl/config.py`): `$SOLOCTL_CONFIG` (must exist if
+  set), then `./soloctl.toml`, then `$XDG_CONFIG_HOME/soloctl/soloctl.toml`
+  (default `~/.config/...`), else defaults. `find_config`,
+  `load_config_with_origin`, `user_config_path`. A relative `library_root`
+  is relative to the file found. `load_config(path)` with an explicit path
+  behaves as before.
+- **`soloctl doctor`** (`soloctl/doctor.py`, CLI `doctor [--library]
+  [--json]`): read-only preflight. Exit 1 if any check fails.
+- **Version 0.2.0** (`pyproject.toml`, `soloctl/__init__.py`).
+- `tests/conftest.py` gets an autouse fixture giving each test an empty
+  `$XDG_CONFIG_HOME` and no `$SOLOCTL_CONFIG`, so the operator's real user
+  config can never leak into a test.
+
+## Decisions made where the docs were silent
+
+- **Before this, config came only from `./soloctl.toml`.** Run from any
+  other directory, soloctl silently used `./library` with no actor. The
+  user config fixes that for live use. `./soloctl.toml` still wins over it
+  (a project-local override); `$SOLOCTL_CONFIG` wins over both because
+  it's an explicit choice, and a missing one is refused, not ignored.
+- **Doctor derives tool needs from the emitters' verification plans**
+  (`plan_for` on one representative ref per built-in emitter; a test keeps
+  that table complete), so it can't drift from what `verify` runs.
+- **`warn` vs `fail`.** Fail: soloctl can't do its job (bad config, no
+  actor, missing layout or instance ID, records the folders can't explain,
+  an unreadable ledger line). Warn: it works but something is degraded or
+  owed (missing tool for one language, stale manifest/index, owed
+  reproject or publication, a withdrawn publication on an approved
+  script). A missing actor fails because every record-writing command
+  refuses without it.
+- **pwsh is version-checked** (`pwsh --version` >= 7.4, probed once per
+  run), since the PowerShell checks use `-CommandWithArgs`.
+- Five tests compared a real compile's `compiled:` stamp to a hardcoded
+  `soloctl 0.1.0`; they now use `__version__`. Tests that pass an explicit
+  `tool_version` are unchanged.
+- A stale message pointing at a nonexistent `--config` option was fixed.
+
+## What was verified, not just asserted
+
+- Mutation check of config lookup, doctor and the CLI command: 25 of 25
+  caught, plus a passing no-op control.
+- Doctor writes nothing: a byte snapshot of a library with records,
+  ledger, manifest and index is unchanged after running it with both
+  injected and real tool probes. Run against the old `~/soloctl-library`
+  skeleton, it changed nothing there either.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- No `--strict` mode treating warnings as failures.
+- Doctor doesn't check PSScriptAnalyzer is installed (it's optional, and
+  checking needs a pwsh session).
