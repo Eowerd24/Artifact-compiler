@@ -656,7 +656,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 - **Fenced paths:** direct-infrastructure and shell paths are retained for standalone use
   only, unreachable from any port (AST call-site tests). Not an integration surface.
 - **Domain schemas:** `artifact`, `artifact-revision`, `verification`, and `approval` are now authored with fixtures; the remaining Stage 2 set stays queued in standards §17.
-- **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
+- **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations (plus `revoke_approval` and `record_review`, merged from the 2026-08 AC-1/AC-2 line and not yet used by any command) are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
 - **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only. `soloctl/approval.py` is the only module outside the port that imports `artifact_port`/`artifact_store` (AST-tested); the compile core, tags, collections, `verify` and config stay contract-free. `soloctl/catalog.py` (manifest/index) reads the records only through `approval.approved_revisions`; the assembly in `library/manifest.py`, `library/index.py` and `library/headers.py` is contract-free.
 
 ## Running tests
@@ -665,7 +665,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1156 tests across configuration, library initialization, transcript
+1165 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),

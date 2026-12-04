@@ -111,7 +111,7 @@ table (D1–D6) or its conflict-resolution table.
   another repo" contract. Distinct from nodectl's now-corrected `backend/ledger.py`, whose header
   used to (falsely) claim exactly that kind of live sync with this file.
 - **Tests:** `pytest`.
-- **Pending:** this repo's S2-1 side is merged (PRs #1 and #2); whether S2-C is complete is unverified from this repo. `v0.3.5` is vendored (merged from the Stage 3 line, 2026-12-04); a later re-vendor is a deliberate decision, and an existing tag is never moved. Done from Stage 3: S3-1 (installable, contracts declared in `pyproject.toml`) and S3-2a (`SoloctlArtifactPort._mutation` refuses a retained `unknown` row with typed `OUTCOME_UNKNOWN` and never re-enters the action; `tests/test_artifact_port_in_flight.py`). Not claimed: an atomic record/event commit, or a reconciler for unknown rows.
+- **Pending:** this repo's S2-1 side is merged (PRs #1 and #2); whether S2-C is complete is unverified from this repo. `v0.3.5` is vendored (merged from the Stage 3 line, 2026-12-04); a later re-vendor is a deliberate decision, and an existing tag is never moved. Done from Stage 3: S3-1 (installable, contracts declared in `pyproject.toml`) and S3-2a (`SoloctlArtifactPort._mutation` refuses a retained `unknown` row with typed `OUTCOME_UNKNOWN` and never re-enters the action; `tests/test_artifact_port_in_flight.py`). Not claimed: an atomic record/event commit, or a reconciler for unknown rows. Also merged 2026-12-04 from `archive/stage2-ac-27e0d37` (AC-1/AC-2): `ucc.review` records, `require_review` in eligibility, and `revoke_approval` on the port and store; no soloctl command calls them yet.
 
 ---
 

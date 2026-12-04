@@ -2329,3 +2329,60 @@ module, so the auto-parametrized boundary test adds none).
 - `--all` lists SQL scripts as skipped on every run. That's noise, but it
   is accurate, and it's the same thing the manifest says.
 - No `--json` output.
+
+# One branch: every line merged into `main` (2026-12-04)
+
+The operator asked for `main` to be the only branch and chose merging the
+unmerged lines into it over tagging and deleting them (after being told it
+moves `main` off the v0.3.0 pin and outside the S2-1 scope note).
+
+## What was merged
+
+- **`ucc-stage3-base`** (covers `stage3-ucc`, `stage3-s3-2a-ac-in-flight`,
+  `stage3-adopt-contracts-v0.3.5`): the v0.3.5 vendor (tree `a9f9258`,
+  identical to the branch's), the `pyproject.toml` contracts pin, S3-2a's
+  typed `OUTCOME_UNKNOWN` in `SoloctlArtifactPort._mutation`, and
+  `tests/test_artifact_port_in_flight.py`.
+- **`archive/stage2-ac-27e0d37`** (AC-0..AC-2, 2026-08): `ucc.review`
+  records in the store, `require_review` in eligibility, `revoke_approval`
+  and `record_review` on the port, `tests/test_review.py`,
+  `tests/test_revoke.py`, and `ARTIFACT-COMPILER-BUILDOUT.md` (marked
+  historical). Its v0.3.1 vendor and pin were not taken: a vendor must equal
+  one tag, and v0.3.5 is later.
+
+## Decisions made where the docs were silent
+
+- **Governing docs keep `main`'s framing.** The Stage 3 AGENTS.md/CLAUDE.md
+  forbid catalog features and "merging or consuming this repo's independent
+  `main`", so they can't govern the merged result. Only their facts were
+  taken (contract baseline, S3-1/S3-2a done). `STAGE-3-UCC-SCOPE.md` is
+  kept, marked historical. The Stage 3 README's "frozen UCC line" banner
+  described that branch and was dropped.
+- **Merged tests get `library/instance.json`** in their port helpers, the
+  way `tests/test_artifact_port.py` does: main's ledger step 23 makes a
+  mutation refuse without it. No assertion changed. Without the merged
+  code, 5 of 6 in-flight tests and both review/revoke tests fail.
+- **Two tidy-ups in the merged store code:** the binding check reads
+  `record["content_hash"]` strictly again (the branch's `.get(…, default)`
+  fallback could never fire, since all three schemas require it, but read
+  as a loosened security check), and `except Exception` around review
+  validation is narrowed to `SchemaValidationError`.
+- **Contract mentions in code** (`approval.py`, `config.py`, `errors.py`)
+  say v0.3.5: `ucc.artifact` still allows only `script`, and the ID form is
+  unchanged.
+
+## What was verified, not just asserted
+
+- 1156 -> 1165 passed (6 in-flight, 2 review/revoke, 1 conformance case for
+  the `review` fixture). All of main's existing tests pass on v0.3.5.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- `pip install -e .` now resolves `ucc-contracts` from its git tag as well
+  (the Stage 3 pin); `pip install -e third_party/ucc-contracts` still
+  installs the vendored copy.
+- `record_review`, `revoke_approval` and `require_review` have no soloctl
+  command or ledger action yet.
+- Nothing from these lines was re-audited beyond its tests and the checks
+  above.

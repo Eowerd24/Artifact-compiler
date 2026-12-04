@@ -252,7 +252,7 @@ class SoloctlArtifactPort:
                     RefusalCode.CONTENT_HASH_MISMATCH,
                     "publication content hash does not match the revision",
                 )
-            verification, approval = self.records.governance(
+            verification, approval, review = self.records.governance(
                 request.revision_id, revision["content_hash"]
             )
             if verification is None or verification["verification_state"] not in {
@@ -262,6 +262,17 @@ class SoloctlArtifactPort:
                     RefusalCode.VERIFICATION_FAILED,
                     "revision verification is not eligible for execution",
                 )
+            if request.require_review:
+                if review is None or "review_state" not in review:
+                    raise ArtifactStoreRefusal(
+                        RefusalCode.VERIFICATION_FAILED,
+                        "revision has no review record",
+                    )
+                if review["review_state"] != "accepted":
+                    raise ArtifactStoreRefusal(
+                        RefusalCode.VERIFICATION_FAILED,
+                        "revision review is not accepted",
+                    )
             if approval is None or approval["approval_state"] != "approved":
                 raise ArtifactStoreRefusal(
                     RefusalCode.APPROVAL_REVOKED,
@@ -313,6 +324,21 @@ class SoloctlArtifactPort:
             },
         )
 
+    def revoke_approval(self, request: dict) -> PortResult:
+        return self._mutation(
+            request,
+            operation_type="artifact.revoke_approval",
+            action=lambda: self.records.revoke_approval(request),
+            event_type="artifact.approval_revoked",
+            subject_kind="artifact_revision",
+            subject_id=lambda value: value["revision_id"],
+            event_payload=lambda value: {
+                "revision_id": value["revision_id"],
+                "approval_id": value["id"],
+                "approval_state": value["approval_state"],
+            },
+        )
+
     def approve_revision(self, request: dict) -> PortResult:
         return self._mutation(
             request,
@@ -341,6 +367,21 @@ class SoloctlArtifactPort:
                 "revision_id": value["revision_id"],
                 "content_hash": value["content_hash"],
                 "channel": value["channel"],
+            },
+        )
+
+    def record_review(self, request: dict) -> PortResult:
+        return self._mutation(
+            request,
+            operation_type="artifact.record_review",
+            action=lambda: self.records.record_review(request),
+            event_type="artifact.review_recorded",
+            subject_kind="artifact_revision",
+            subject_id=lambda value: value["revision_id"],
+            event_payload=lambda value: {
+                "revision_id": value["revision_id"],
+                "review_id": value["id"],
+                "review_state": value["review_state"],
             },
         )
 
