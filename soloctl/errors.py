@@ -214,7 +214,7 @@ class ApprovalError(SoloctlError):
 
 
 class UnsupportedApprovalKindError(ApprovalError):
-    """Only `scripts/…` can be approved: the vendored ucc-contracts v0.3.0
+    """Only `scripts/…` can be approved: the vendored ucc-contracts v0.3.5
     `ucc.artifact` allows only `artifact_type: "script"` (operator-locked
     2026-11-29). Prompts and runbooks stay drafts; there is no folder-based
     fallback."""

@@ -318,7 +318,7 @@ soloctl lib publish --all --library ./library
 ```
 
 - **Scripts only.** `prompts/…` and `runbooks/…` are refused with a typed
-  error: the vendored `ucc.artifact` (v0.3.0) allows only scripts. They can
+  error: the vendored `ucc.artifact` (v0.3.5) allows only scripts. They can
   still be verified, tagged and collected as drafts.
 - **`approve` gates** (refused with nothing written): actor configured, a
   draft in `drafts/scripts/`, a filled-in `verify-with:` header line (not
@@ -631,7 +631,8 @@ Fence label → language → artifact type → emitter:
 
 ## UCC conformance
 
-Uses the **ucc-contracts v0.3.0** contracts release. The exact D8 export set is vendored at
+Uses the **ucc-contracts v0.3.5** contracts release (declared in `pyproject.toml`; `v0.3.0`
+until 2026-12-04). The exact D8 export set is vendored at
 `third_party/ucc-contracts/` (schemas, lifecycle transition tables, ID/hash/path
 primitives — no domain code). `tests/contracts/` asserts this repo's own
 (de)serialization and validation matches the pinned contracts exactly;
@@ -644,7 +645,7 @@ legacy `transcript.import` line in `library/events.jsonl`.
 
 This remains a standalone-usable Artifact Compiler, now carrying the additive S2-1 owner-side record store and real in-process `ArtifactPort`. It is *not* the UCC product, a network service, or a cross-owner canonical writer.
 
-- **Shared contracts:** `ucc-contracts v0.3.0`. The vendor is copied only from upstream, never hand-edited.
+- **Shared contracts:** `ucc-contracts v0.3.5`. The vendor is copied only from upstream, never hand-edited.
 - **Entity IDs:** S2-1 Artifact mutations and events use real `art_`/`rev_`/`ver_`/`apr_`/`pub_` ULIDs. Legacy transcript-import events still use the documented operation subject until S2-5 completes the remaining D4 cutover.
 - **Events are dual-written:** the v1 legacy ledger *and* a schema-conformant `ucc.event`
   stream, for every audited command, including the port's record mutations

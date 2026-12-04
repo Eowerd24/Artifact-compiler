@@ -17,7 +17,7 @@ re-sync here if the shared core changes.
 
 ## 0. What this repo is
 
-A standalone-usable Artifact Compiler on the post-fork Stage 2 line. S2-1 additively introduces this owner’s canonical Artifact records and real in-process `ArtifactPort`; it does not turn this repo into the UCC product. Contract baseline: immutable tag `ucc-contracts` `v0.3.0` (commit `4051a353ff558bf925ed690fc54b06e518727092`), vendored byte-identical under `third_party/ucc-contracts/` (git tree `71dc3aaa8cec9c1f3b65c55f82fa277df51a896f`). Upstream has since tagged `v0.3.1`–`v0.3.4`; moving to any of them is a separate, deliberate re-vendor that has not been done.
+A standalone-usable Artifact Compiler on the post-fork Stage 2 line. S2-1 additively introduces this owner’s canonical Artifact records and real in-process `ArtifactPort`; it does not turn this repo into the UCC product. Contract baseline: immutable tag `ucc-contracts` `v0.3.5` (tag on `31e3019`), vendored as the exact D8 export set under `third_party/ucc-contracts/` (git tree `a9f92582a89c94ab699f3d6e1fb7701b67b7f4a7`) and declared in `pyproject.toml`. `main` vendored `v0.3.0` until 2026-12-04. On 2026-12-04, at the operator's direction, the UCC Stage 3 line (`ucc-stage3-base`: S3-1 installable package, S3-2a typed `OUTCOME_UNKNOWN` for a retained `unknown` idempotency row, the v0.3.4 then v0.3.5 re-vendor) was merged into `main`, together with every other branch, so `main` is the only branch. That line's history is kept in `main`; it also continues in the UCC repository `Eowerd24/ucc` under `packages/artifact-compiler/` (decision D16; tag `ucc-standalone-final`). `docs/roadmap/STAGE-3-UCC-SCOPE.md` is kept as its historical scope record; it doesn't govern `main`.
 
 Two documents outrank this file and each other in this order — read them before non-trivial work:
 
@@ -111,7 +111,7 @@ table (D1–D6) or its conflict-resolution table.
   another repo" contract. Distinct from nodectl's now-corrected `backend/ledger.py`, whose header
   used to (falsely) claim exactly that kind of live sync with this file.
 - **Tests:** `pytest`.
-- **Pending:** `v0.3.0` is cut upstream and vendored here; this repo's S2-1 side is merged (PRs #1 and #2). Whether S2-C is complete is unverified from this repo. Re-vendoring to a later tag (upstream `main` is at `v0.3.4` as of 2026-10-19) is an open, deliberate decision; never move an existing tag.
+- **Pending:** this repo's S2-1 side is merged (PRs #1 and #2); whether S2-C is complete is unverified from this repo. `v0.3.5` is vendored (merged from the Stage 3 line, 2026-12-04); a later re-vendor is a deliberate decision, and an existing tag is never moved. Done from Stage 3: S3-1 (installable, contracts declared in `pyproject.toml`) and S3-2a (`SoloctlArtifactPort._mutation` refuses a retained `unknown` row with typed `OUTCOME_UNKNOWN` and never re-enters the action; `tests/test_artifact_port_in_flight.py`). Not claimed: an atomic record/event commit, or a reconciler for unknown rows.
 
 ---
 

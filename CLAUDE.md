@@ -12,6 +12,10 @@ Guidance for Claude Code in this repository. This is the standalone-usable Artif
 2. `docs/roadmap/UCC-Shared-Roadmap-To-Fork.md` — the plan, gates, path to fork (§8).
 3. `docs/reference/UCC-Standards-and-Layout-Reference.md` — the conventions.
 
+`main` is the only branch: the UCC Stage 3 line was merged into it on 2026-12-04
+(AGENTS.md §0). `docs/roadmap/STAGE-3-UCC-SCOPE.md` is that line's historical
+scope record and does not govern `main`.
+
 If this file or AGENTS.md disagrees with the roadmap/standards, those win. If the
 vendored `ucc-contracts` disagrees with any prose, the code wins.
 
@@ -23,7 +27,7 @@ vendored `ucc-contracts` disagrees with any prose, the code wins.
 3. **Don't cross the fences** — the standalone-only infra/shell paths listed in
    AGENTS.md must never be reached from a port. Fence tests are **AST-based**;
    never weaken one to a substring match to make it pass. (AGENTS.md §1.3–1.4)
-4. **`ucc-contracts` is vendored + pinned** — never hand-edit it locally. This branch vendors upstream tag `v0.3.0` (commit `4051a353ff558bf925ed690fc54b06e518727092`); released branches advance only by immutable tags. (AGENTS.md §1.5)
+4. **`ucc-contracts` is vendored + pinned** — never hand-edit it locally. `main` vendors upstream tag `v0.3.5` (tag on `31e3019`, merged from the Stage 3 line on 2026-12-04; `v0.3.0` before that); released branches advance only by immutable tags. (AGENTS.md §1.5)
 5. **Six-field format for every change**, delivered on reviewed branches with exact dependency pins. Keep the repo independently runnable and green. (AGENTS.md §1.7–1.8)
 
 ## Working notes for Claude Code

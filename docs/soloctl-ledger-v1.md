@@ -62,7 +62,7 @@ rule against broad exception swallowing); see §6.
 
 ## 2. `ucc.event`
 
-The vendored contract's `ucc.event` (v0.3.0), built and validated through
+The vendored contract's `ucc.event` (v0.3.0 when written; v0.3.5 now, unchanged), built and validated through
 `soloctl/ucc_events.py`:
 
 - **`actor`** is `{"kind": "human", "id": operator_actor_id}`, never a

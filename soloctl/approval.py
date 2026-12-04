@@ -121,7 +121,7 @@ __all__ = [
 # The one ucc.publication channel the vendored contract allows.
 EXECUTION_CHANNEL = "execution"
 
-# The only kind the vendored ucc.artifact (v0.3.0, artifact_type "script")
+# The only kind the vendored ucc.artifact (v0.3.5, artifact_type "script")
 # can hold. Prompts and runbooks stay drafts (operator-locked 2026-11-29).
 APPROVABLE_KIND = "scripts"
 
@@ -335,7 +335,7 @@ def _require_script(ref: str) -> None:
     kind = ref.split("/")[0]
     if kind != APPROVABLE_KIND:
         raise UnsupportedApprovalKindError(
-            f"{ref} can't be approved: the vendored ucc-contracts v0.3.0 "
+            f"{ref} can't be approved: the vendored ucc-contracts v0.3.5 "
             f"`ucc.artifact` allows only `artifact_type: \"script\"`, so only "
             f"{APPROVABLE_KIND}/… can become S2-1 records. {kind}/… stay drafts "
             f"(they can still be verified, tagged and collected) until a "
