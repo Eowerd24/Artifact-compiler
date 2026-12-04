@@ -30,7 +30,7 @@ _KNOWN_KEYS = {
     "operator_actor_id",
 }
 
-# The vendored ucc-contracts v0.3.0 ID form (`ucc_contracts.ids._ID_RE`)
+# The vendored ucc-contracts v0.3.5 ID form (`ucc_contracts.ids._ID_RE`)
 # with the prefix fixed to `act`. Repeated here rather than imported so
 # config stays contract-free: the compile core and `soloctl verify` load it
 # without `ucc_contracts` (tests/test_approval.py checks the two agree).

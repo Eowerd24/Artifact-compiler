@@ -318,7 +318,7 @@ soloctl lib publish --all --library ./library
 ```
 
 - **Scripts only.** `prompts/…` and `runbooks/…` are refused with a typed
-  error: the vendored `ucc.artifact` (v0.3.0) allows only scripts. They can
+  error: the vendored `ucc.artifact` (v0.3.5) allows only scripts. They can
   still be verified, tagged and collected as drafts.
 - **`approve` gates** (refused with nothing written): actor configured, a
   draft in `drafts/scripts/`, a filled-in `verify-with:` header line (not
@@ -631,7 +631,8 @@ Fence label → language → artifact type → emitter:
 
 ## UCC conformance
 
-Uses the **ucc-contracts v0.3.0** contracts release. The exact D8 export set is vendored at
+Uses the **ucc-contracts v0.3.5** contracts release (declared in `pyproject.toml`; `v0.3.0`
+until 2026-12-04). The exact D8 export set is vendored at
 `third_party/ucc-contracts/` (schemas, lifecycle transition tables, ID/hash/path
 primitives — no domain code). `tests/contracts/` asserts this repo's own
 (de)serialization and validation matches the pinned contracts exactly;
@@ -644,7 +645,7 @@ legacy `transcript.import` line in `library/events.jsonl`.
 
 This remains a standalone-usable Artifact Compiler, now carrying the additive S2-1 owner-side record store and real in-process `ArtifactPort`. It is *not* the UCC product, a network service, or a cross-owner canonical writer.
 
-- **Shared contracts:** `ucc-contracts v0.3.0`. The vendor is copied only from upstream, never hand-edited.
+- **Shared contracts:** `ucc-contracts v0.3.5`. The vendor is copied only from upstream, never hand-edited.
 - **Entity IDs:** S2-1 Artifact mutations and events use real `art_`/`rev_`/`ver_`/`apr_`/`pub_` ULIDs. Legacy transcript-import events still use the documented operation subject until S2-5 completes the remaining D4 cutover.
 - **Events are dual-written:** the v1 legacy ledger *and* a schema-conformant `ucc.event`
   stream, for every audited command, including the port's record mutations
@@ -655,7 +656,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 - **Fenced paths:** direct-infrastructure and shell paths are retained for standalone use
   only, unreachable from any port (AST call-site tests). Not an integration surface.
 - **Domain schemas:** `artifact`, `artifact-revision`, `verification`, and `approval` are now authored with fixtures; the remaining Stage 2 set stays queued in standards §17.
-- **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
+- **`ArtifactPort` is real for S2-1:** create/approve/publish/withdraw mutations (plus `revoke_approval` and `record_review`, merged from the 2026-08 AC-1/AC-2 line and not yet used by any command) are idempotent; reads return canonical records; eligibility fails closed on publication, verification, approval, entrypoint, and hash evidence.
 - **Governance authority is record-based.** `drafts/approved/revoked/superseded` remain projection/export directories only. `soloctl/approval.py` is the only module outside the port that imports `artifact_port`/`artifact_store` (AST-tested); the compile core, tags, collections, `verify` and config stay contract-free. `soloctl/catalog.py` (manifest/index) reads the records only through `approval.approved_revisions`; the assembly in `library/manifest.py`, `library/index.py` and `library/headers.py` is contract-free.
 
 ## Running tests
@@ -664,7 +665,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1156 tests across configuration, library initialization, transcript
+1165 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),

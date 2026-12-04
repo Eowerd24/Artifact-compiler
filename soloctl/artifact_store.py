@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 from ucc_contracts import is_safe_relpath, is_valid_hash, is_valid_id, new_id, validate_document
+from ucc_contracts.schema import SchemaValidationError
 from ucc_contracts.ports import RefusalCode
 
 from .library.atomic import atomic_write_bytes, atomic_write_text
@@ -52,6 +53,7 @@ class ArtifactRecordStore:
         self.revisions = self.root / "revisions"
         self.verifications = self.root / "verifications"
         self.approvals = self.root / "approvals"
+        self.reviews = self.root / "reviews"
         self.publications = self.root / "publications"
         self.lock_path = self.root / ".records.lock"
 
@@ -431,6 +433,13 @@ class ArtifactRecordStore:
                 reason=request.get("reason"),
             )
 
+    def revoke_approval(self, request: dict) -> dict:
+        request = dict(request)
+        request["approval_state"] = "revoked"
+        if "reason" not in request:
+            request["reason"] = "Revoked"
+        return self.approve_revision(request)
+
     def approve_revision(self, request: dict) -> dict:
         revision_id = self._require_id(request.get("revision_id"), "rev", "revision_id")
         actor_id = self._require_id(request.get("created_by"), "act", "created_by")
@@ -478,14 +487,17 @@ class ArtifactRecordStore:
 
     def governance(
         self, revision_id: str, content_hash: str
-    ) -> tuple[dict | None, dict | None]:
+    ) -> tuple[dict | None, dict | None, dict | None]:
         verification = self._latest_record(self.verifications / revision_id)
         approval = self._latest_record(self.approvals / revision_id)
+        review = self._latest_record(self.reviews / revision_id)
         if verification is not None:
             validate_document("verification", verification)
         if approval is not None:
             validate_document("approval", approval)
-        for label, record in (("verification", verification), ("approval", approval)):
+        if review is not None:
+            validate_document("review", review)
+        for label, record in (("verification", verification), ("approval", approval), ("review", review)):
             if record is not None and (
                 record["revision_id"] != revision_id
                 or record["content_hash"] != content_hash
@@ -494,7 +506,7 @@ class ArtifactRecordStore:
                     RefusalCode.SECURITY_VIOLATION,
                     f"{label} record is not bound to the requested revision",
                 )
-        return verification, approval
+        return verification, approval, review
 
     # ------------------------------------------------------------------
     # Read helpers for the WP5b edge (`soloctl/approval.py`). Additive and
@@ -581,7 +593,7 @@ class ArtifactRecordStore:
                     RefusalCode.PUBLICATION_WITHDRAWN,
                     "the exact revision publication was withdrawn",
                 )
-            verification, approval = self.governance(revision_id, revision["content_hash"])
+            verification, approval, review = self.governance(revision_id, revision["content_hash"])
             if verification is None or verification["verification_state"] not in {
                 "not_required", "passed"
             }:
@@ -634,3 +646,35 @@ class ArtifactRecordStore:
                 self._publication_path(publication_id), "publication", publication
             )
             return publication
+
+    def record_review(self, request: dict) -> dict:
+        revision_id = self._require_id(request.get("revision_id"), "rev", "revision_id")
+        actor_id = self._require_id(request.get("created_by"), "act", "created_by")
+        state = request.get("review_state", "pending")
+        with self.locked():
+            revision, _ = self.revision_with_manifest(revision_id)
+            review = {
+                "schema": "ucc.review",
+                "schema_version": 1,
+                "id": new_id("rvw"),
+                "created_at": now_iso(),
+                "created_by": actor_id,
+                "record_version": 1,
+                "revision_id": revision_id,
+                "content_hash": revision["content_hash"],
+                "review_state": state,
+            }
+            if request.get("notes") is not None:
+                review["notes"] = self._require_text(request["notes"], "notes")
+            try:
+                validate_document("review", review)
+            except SchemaValidationError as exc:
+                raise ArtifactStoreRefusal(
+                    RefusalCode.VALIDATION_ERROR, f"invalid review record: {exc}"
+                ) from exc
+            self._write_document(
+                self.reviews / revision_id / f"{review['id']}.json",
+                "review",
+                review,
+            )
+            return review
