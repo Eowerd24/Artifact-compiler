@@ -16,7 +16,7 @@ Rules applied everywhere (spec §3–§6):
   writes nothing;
 - audited refusals are the policy refusals the spec names: a secret refusal
   (`compile`; `import` lives in cli.py) and an approval-gate refusal
-  (`lib approve|confirm|revoke|reproject` raising `ApprovalError`), both
+  (`lib approve|confirm|publish|revoke|reproject` raising `ApprovalError`), both
   `denied`. Argument and library-state refusals (bad names, unknown
   artifacts, corrupt registries, catalog errors, a missing actor) write
   nothing, like bad arguments;
@@ -33,9 +33,9 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .approval import (
-    EXIT_NOT_PASSED, ApprovalOutcome, ConfirmOutcome, ReprojectOutcome, RevokeOutcome,
-    approve_artifact, check_revoke_reason, confirm_artifact, reproject_library,
-    revoke_artifact,
+    EXIT_NOT_PASSED, ApprovalOutcome, ConfirmOutcome, PublishOutcome, ReprojectOutcome,
+    RevokeOutcome, approve_artifact, check_revoke_reason, confirm_artifact,
+    publish_artifacts, reproject_library, revoke_artifact,
 )
 from .audit import (
     SUBJECT_COMPILE, SUBJECT_CURATION, SUBJECT_MAINTENANCE, SUBJECT_VERIFY,
@@ -328,7 +328,7 @@ def perform_member_change(config: SoloctlConfig, verb: str, name: str,
 
 
 # ---------------------------------------------------------------------------
-# lib approve | confirm | revoke | reproject
+# lib approve | confirm | publish | revoke | reproject
 # ---------------------------------------------------------------------------
 def perform_approve(config: SoloctlConfig, artifact: str, *,
                     supersedes: str | None = None) -> ApprovalOutcome:
@@ -394,6 +394,45 @@ def perform_confirm(config: SoloctlConfig, artifact: str, *,
                 "published": outcome.publication_id is not None,
                 "manifest_rebuilt": outcome.manifest is not None and outcome.manifest.written},
         artifacts=[outcome.ref], links=links, note=note or "")
+    raise_if_incomplete(trace, action, outcome=outcome)
+    return outcome
+
+
+def perform_publish(config: SoloctlConfig, artifact: str | None, *,
+                    dry_run: bool = False) -> PublishOutcome:
+    """`soloctl lib publish <artifact> | --all`: `lib.publish`. No command
+    ucc.event: the port's `artifact.revision_published` events cover it,
+    and the line links them. A run that publishes nothing is a no-op; a dry
+    run writes nothing and needs no actor."""
+    if dry_run:
+        return publish_artifacts(config, artifact, dry_run=True)
+    auditor = open_auditor(config)
+    action = "lib.publish"
+    events: list[dict[str, Any]] = []
+    target = "library" if artifact is None else _target_ref(config, artifact)
+    outcome = _run_lib(auditor, action, target, events, lambda: publish_artifacts(
+        config, artifact, on_event=events.append), params={"all": artifact is None})
+    status, exit_code = _rebuilt(outcome.manifest)
+    published = outcome.published
+    if not published and status == "ok":
+        return outcome
+    links: dict[str, Any] = {}
+    if artifact is not None:
+        (item,) = published
+        links.update(revision_id=item.revision_id, publication_id=item.publication_id)
+    else:
+        links["publication_ids"] = [i.publication_id for i in published]
+    links.update(_event_ids(events))
+    skipped = Counter(i.reason for i in outcome.items if i.action == "skip")
+    trace = auditor.record(
+        action=action, target=target, status=status, exit_code=exit_code,
+        params={"all": artifact is None, "published": len(published),
+                "already_published": sum(1 for i in outcome.items
+                                         if i.action == "already-published"),
+                "skipped": dict(sorted(skipped.items())),
+                "manifest_rebuilt": outcome.manifest is not None and outcome.manifest.written},
+        artifacts=[i.ref for i in published], links=links,
+        note=(outcome.manifest.error or "") if outcome.manifest else "")
     raise_if_incomplete(trace, action, outcome=outcome)
     return outcome
 

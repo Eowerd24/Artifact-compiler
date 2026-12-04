@@ -141,7 +141,10 @@ WP5c therefore adds publication to the lifecycle:
   runnable;
 - with `manual_verification_required = false`, `lib approve` publishes
   instead;
-- `lib revoke` and supersession already withdraw publications.
+- `lib revoke` and supersession already withdraw publications;
+- `lib publish` publishes scripts that became eligible without either
+  command running, chiefly after `manual_verification_required` changes
+  from true to false ([soloctl-publish.md](soloctl-publish.md)).
 
 The build itself never writes records; it only reads them.
 

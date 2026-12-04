@@ -42,7 +42,8 @@ from .verification.service import VerifyOutcome
 
 if TYPE_CHECKING:
     from .approval import (
-        ApprovalOutcome, ConfirmOutcome, ReprojectOutcome, RevokeOutcome, StatusOutcome,
+        ApprovalOutcome, ConfirmOutcome, PublishOutcome, ReprojectOutcome, RevokeOutcome,
+        StatusOutcome,
     )
     from .catalog import BuildResult, CheckResult, ManifestRebuild
 
@@ -347,6 +348,28 @@ def _render_confirm(outcome: ConfirmOutcome) -> None:
         print(f"  published:    {outcome.publication_id} (execution)")
     if not outcome.recorded and not outcome.reprojected:
         print("  records and projection were already up to date")
+    _render_manifest_rebuild(outcome.manifest)
+
+
+def _render_publish(outcome: PublishOutcome) -> None:
+    from .approval import skip_hint
+    note = " (dry run: nothing written)" if outcome.dry_run else ""
+    count = len(outcome.published)
+    verb = "would publish" if outcome.dry_run else "published"
+    print(f"soloctl lib publish — {verb} {count}{note}")
+    for item in outcome.items:
+        if item.action == "publish":
+            pid = f" -> {item.publication_id}" if item.publication_id else ""
+            print(f"  {verb}: {item.ref} ({item.revision_id}, {item.label}){pid}")
+        elif item.action == "already-published":
+            print(f"  already published: {item.ref} ({item.publication_id})")
+        else:
+            assert item.reason is not None
+            print(f"  skipped: {item.ref} — {item.reason}: {skip_hint(item.reason)}")
+    if not outcome.items:
+        print("  no approved scripts")
+    elif not count:
+        print("  nothing to publish")
     _render_manifest_rebuild(outcome.manifest)
 
 
@@ -667,6 +690,31 @@ def lib_confirm(
     outcome = _run_lib_op(lambda: services.perform_confirm(config, artifact, note=note),
                           _render_confirm)
     _render_confirm(outcome)
+    _exit_if_not_rebuilt(outcome.manifest)
+
+
+@lib_app.command("publish")
+def lib_publish(
+    artifact: str = typer.Argument(None, help="An approved script, e.g. scripts/foo.sh"),
+    all_: bool = typer.Option(False, "--all", help="Every approved script that should be "
+                              "published and isn't"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be published, "
+                                 "write nothing"),
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+) -> None:
+    """Publish approved runnable scripts to execution that the current
+    policy makes eligible but that were never published (e.g. after
+    manual_verification_required changed from true to false). Exit 0 done
+    (or nothing to do), 8 published but the manifest couldn't be rebuilt,
+    1 refused."""
+    if (artifact is None) == (not all_):
+        typer.secho("ERROR: name one approved script, or give --all (not both)",
+                    fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    config = _resolve_config(library)
+    outcome = _run_lib_op(lambda: services.perform_publish(
+        config, None if all_ else artifact, dry_run=dry_run), _render_publish)
+    _render_publish(outcome)
     _exit_if_not_rebuilt(outcome.manifest)
 
 

@@ -2258,3 +2258,74 @@ module.
   defers it). `--since`/`--until` don't skip whole months by file name.
 - No follow (`tail -f`) mode.
 
+
+# `lib publish` — publishing what the policy now allows (2026-11-30)
+
+The operator signed off the design on 2026-11-30: build `lib publish`,
+don't build `lib unpublish`. Spec: `docs/soloctl-publish.md`. Baseline
+1117 passed; now 1156, all 39 new ones in `tests/test_publish.py` (no new
+module, so the auto-parametrized boundary test adds none).
+
+## What was added
+
+- **`soloctl/approval.py`**: `publish_artifacts` (one named script, or
+  every approved revision for `--all`), `PublishItem`, `PublishOutcome`,
+  `PUBLISH_SKIP_REASONS`, `skip_hint`. It lives in approval.py because
+  that is the only module allowed to import the port
+  (`test_only_the_edge_imports_the_port_and_store`), and it publishes
+  through the existing `_publish`, so it shares the
+  `soloctl:lib-publish:{revision}` key with approve and confirm.
+- **`soloctl/services.py`**: `perform_publish`, a new ledger action
+  `lib.publish` with no command `ucc.event` (the port's
+  `artifact.revision_published` events cover it, as for approve/confirm).
+- **CLI**: `soloctl lib publish <artifact> | --all [--dry-run]`.
+- Ledger spec §3 has the new catalog row; manifest spec and README point
+  at the new page.
+
+## Decisions made where the docs were silent
+
+- **No `lib unpublish`.** `artifact_store.publish_revision` (fenced)
+  refuses `publication_withdrawn` for any revision whose publication was
+  ever withdrawn, so withdrawal is permanent per revision. An unpublish
+  would strand an approved script and break a later `confirm`. `revoke`
+  already stops a script.
+- **No automatic withdrawal when the setting goes back to true.** The
+  manifest already marks approved-unverified scripts not runnable then.
+- **A named script that can't be published is refused** (a `denied`
+  line, exit 1) with what to do instead. **`--all` reports skips** with
+  stable codes and exits 0: it's a sweep, and SQL alone would otherwise
+  make every run fail.
+- **A projection that doesn't match the records is skipped/refused**
+  (`projection-mismatch`), as the manifest would mark it not runnable
+  anyway: run `lib reproject` first. For a named script, `_bind` already
+  checks the file against the label it claims; publish also requires the
+  records to agree with that label (an interrupted confirm leaves them
+  ahead).
+- **Plan first, then publish.** All reads finish before the first
+  publication, so a read failure leaves nothing half-done.
+- **No projection change.** Publication isn't shown in the review line;
+  the manifest is where it's visible.
+- **Ledger `links`**: `revision_id` + `publication_id` for a named
+  script, `publication_ids` for `--all` (the reproject precedent of a
+  plural key for a list).
+
+## What was verified, not just asserted
+
+- Mutation check of the new code in approval.py, services.py and cli.py:
+  27 of 28 caught, plus a passing no-op control. The survivor is
+  equivalent: making `--all` call `_publish` for already-published
+  revisions too replays the same key, and the store returns the existing
+  publication without emitting an event (the mixed-run test checks
+  exactly one new event).
+- A real-binary run on a scratch library: approve under manual
+  verification → change the setting → `manifest build` lists the script
+  `not-published` → `lib publish --all --dry-run` writes nothing →
+  `lib publish --all` publishes it and the rebuilt manifest says runnable
+  → a re-run says already published and writes nothing.
+- The full suite ran in an independent fresh clone of the pushed branch.
+
+## Known limitations
+
+- `--all` lists SQL scripts as skipped on every run. That's noise, but it
+  is accurate, and it's the same thing the manifest says.
+- No `--json` output.
