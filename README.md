@@ -1,4 +1,4 @@
-# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing, log, publish)
+# soloctl — Artifact Compiler backend (Work Packages 1-4, 5a, 5b, 5c, ledger, browsing, log, publish, doctor)
 
 Local-first backend that imports chat transcripts, extracts reusable
 artifacts, and now stores minimal canonical script Artifact/Revision/Verification/Approval/Publication records with hash-addressed content. Single operator, no database,
@@ -71,10 +71,42 @@ tooling, full-text search, or a rich review workflow.
 
 Requires Python 3.11+.
 
+For development:
+
 ```bash
 pip install -e ".[dev]"
 pip install -e third_party/ucc-contracts   # vendored contracts; tests import it
 ```
+
+For live use, install a pinned release as its own command
+([docs/soloctl-live.md](docs/soloctl-live.md)):
+
+```bash
+uv tool install "git+https://github.com/Eowerd24/Artifact-compiler.git@v0.2.0"
+```
+
+## Live use: configuration and `soloctl doctor`
+
+soloctl reads the first `soloctl.toml` it finds: `$SOLOCTL_CONFIG` (must
+exist if set), then `./soloctl.toml`, then the user config
+`~/.config/soloctl/soloctl.toml` (`$XDG_CONFIG_HOME` respected), else
+defaults. A relative `library_root` is relative to that file. Put the live
+library, your `operator_actor_id` and the policy in the user config and
+every directory uses them.
+
+```bash
+soloctl doctor                 # read-only preflight; exit 1 if anything fails
+soloctl doctor --json
+```
+
+`doctor` checks the configuration, the operator actor, the library layout
+and instance ID, the verification tools each enabled language needs (from
+the emitters' own plans; `pwsh` must be 7.4+), whether `manifest.json` and
+`index.json` are current, whether the folders match the records, owed or
+impossible publications, and that the ledger reads cleanly. Each check is
+`ok`, `warn` or `FAIL` with what to do next. It writes nothing and needs no
+actor. Full guide, including installing the tools on Ubuntu:
+[docs/soloctl-live.md](docs/soloctl-live.md).
 
 ## `soloctl init`
 
@@ -665,7 +697,7 @@ This remains a standalone-usable Artifact Compiler, now carrying the additive S2
 python3 -m pytest tests/ -v
 ```
 
-1165 tests across configuration, library initialization, transcript
+1201 tests across configuration, library initialization, transcript
 render/parse round-tripping, the markdown/ChatGPT/Claude importers, the
 importer registry, extractor regression (converted from the original
 `selftest.py` bare-assert suite, extended for multi-language extraction),
@@ -674,5 +706,6 @@ the verification engine, approval/revocation through the records, the
 manifest, publication (including `lib publish`) and search index, the v1
 ledger and its dual-write,
 browsing (`lib list|search|show`), the ledger reader (`soloctl log`),
+config lookup and the live preflight (`soloctl doctor`),
 an end-to-end MVP run, and the UCC contracts/ports. Versioned fixtures live under
 `tests/fixtures/{chatgpt,claude}/v1/`.

@@ -1,6 +1,6 @@
 [project]
 name = "soloctl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first artifact compiler backend: imports transcripts, extracts artifacts, emits a draft/approved library."
 requires-python = ">=3.11"
 dependencies = [

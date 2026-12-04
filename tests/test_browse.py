@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from soloctl import cli
+from soloctl import __version__
 from soloctl.approval import approve_artifact, confirm_artifact, revoke_artifact
 from soloctl.browse import list_artifacts, search_artifacts, show_artifact
 from soloctl.compiler.compile import compile_transcript
@@ -276,7 +277,7 @@ def test_show_a_draft(cfg):
     assert out.records is None and out.execution is None
     assert out.tags == ("ops",) and out.risk_flags == ("sudo",)
     header = dict(out.header)
-    assert header["compiled"] == f"soloctl 0.1.0 {TS}"
+    assert header["compiled"] == f"soloctl {__version__} {TS}"
     assert header["verify-with"] == PLACEHOLDER and header["risk-flags"] == "sudo"
     assert show_artifact(cfg, f"artifacts/drafts/{RUNBOOK}") == out
 

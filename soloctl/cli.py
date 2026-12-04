@@ -1002,6 +1002,39 @@ def reindex(
     render(_run_lib_op(lambda: services.perform_reindex(config), render))
 
 
+@app.command("doctor")
+def doctor(
+    library: Path = typer.Option(None, "--library", help="Library root directory"),
+    as_json: bool = _JSON_OPT,
+) -> None:
+    """Check whether soloctl is ready for live use: config, operator actor,
+    library, verification tools, manifest/index, records, publications and
+    the ledger. Read-only; needs no actor. Exit 0 ready (warnings allowed),
+    1 if any check failed."""
+    from .doctor import run_doctor
+    report = run_doctor(library=library)
+    if as_json:
+        _print_json(report.as_dict())
+    else:
+        origin = f" ({report.config_origin})" if report.config_path else ""
+        print(f"soloctl doctor — library {report.library_root or '(unknown)'}")
+        print(f"  config: {report.config_path or '(defaults)'}{origin}")
+        marks = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}
+        colors = {"ok": None, "warn": typer.colors.YELLOW, "fail": typer.colors.RED}
+        for check in report.checks:
+            typer.secho(f"  {marks[check.status]}  {check.area:<12} {check.summary}",
+                        fg=colors[check.status])
+            if check.hint and check.status != "ok":
+                print(f"{'':20}→ {check.hint}")
+            elif check.hint:
+                print(f"{'':20}  {check.hint}")
+        failed, warned = len(report.failed), len(report.warnings)
+        verdict = "not ready" if failed else "ready"
+        print(f"{verdict}: {failed} failed, {warned} warning(s)")
+    if report.failed:
+        raise typer.Exit(1)
+
+
 # --------------------------------------------------------------------------- tag
 _LIBRARY_OPT = typer.Option(None, "--library", help="Library root directory")
 

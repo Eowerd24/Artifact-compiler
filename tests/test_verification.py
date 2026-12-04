@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 import soloctl.library.refs as refs_mod
 import soloctl.verification as verification_pkg
 from soloctl import cli
+from soloctl import __version__
 from soloctl.compiler.classify import SUPPORTED_LANGUAGES
 from soloctl.compiler.compile import compile_transcript
 from soloctl.compiler.extract import extract
@@ -717,7 +718,7 @@ def test_verify_writes_an_atomic_deterministic_record(cfg, monkeypatch):
     assert doc["schema"] == RECORD_SCHEMA
     assert doc["ref"] == "prompts/summarize-audit.md" and doc["state"] == "draft"
     assert doc["sha256"] == hashlib.sha256(art.read_bytes()).hexdigest()
-    assert doc["compiled"] == f"soloctl 0.1.0 {TS}"
+    assert doc["compiled"] == f"soloctl {__version__} {TS}"
     assert doc["verdict"] == "passed" and doc["scope"] == "automatic"
     assert "never implies manual verification" in doc["note"]
     assert [c["name"] for c in doc["checks"]] == [

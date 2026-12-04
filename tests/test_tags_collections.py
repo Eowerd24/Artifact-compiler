@@ -16,6 +16,7 @@ import soloctl.library.collections as collections_mod
 import soloctl.library.refs as refs_mod
 import soloctl.library.tags as tags_mod
 from soloctl import cli
+from soloctl import __version__
 from soloctl.compiler.compile import compile_transcript
 from soloctl.config import SoloctlConfig
 from soloctl.errors import (
@@ -37,7 +38,7 @@ from soloctl.library.tags import (
 POLYGLOT = Path(__file__).parent / "fixtures" / "transcript-polyglot.md"
 TS = "2026-10-19T12:00:00.000+00:00"
 TS2 = "2026-10-20T08:00:00.000+00:00"
-STAMP = f"soloctl 0.1.0 {TS}"
+STAMP = f"soloctl {__version__} {TS}"
 SH, SQL, PROMPT = "scripts/disk-audit.sh", "scripts/largest-tables.sql", "prompts/summarize-audit.md"
 
 
@@ -223,7 +224,7 @@ def test_reused_name_is_stale_never_reattached(cfg):
     add_members(cfg, "ops", [SH])
     draft(cfg, SH).unlink()
     compile_transcript(cfg, POLYGLOT, compiled_at=TS2)     # re-claims disk-audit.sh
-    assert read_compiled_stamp(draft(cfg, SH)) == f"soloctl 0.1.0 {TS2}"
+    assert read_compiled_stamp(draft(cfg, SH)) == f"soloctl {__version__} {TS2}"
     assert artifact_tags(cfg, SH).status == "stale"
     assert show_collection(cfg, "ops").members[0].status == "stale"
     with pytest.raises(StaleReferenceError, match="soloctl tag remove scripts/disk-audit.sh disk"):
